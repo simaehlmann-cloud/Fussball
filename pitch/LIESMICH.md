@@ -13,7 +13,9 @@ wirkt nur, wenn die App in einem Rahmen läuft; die Store-Version ist davon unbe
 
 Diese Dateien aus `pitchpro` hierher kopieren:
 `index.html`, `sw.js`, `manifest.json`, `image.png`, `icon_maskable.png`,
-`datenschutz.html`, `datenschutz-en.html`, `impressum.html`, `impressum-en.html`.
+`datenschutz.html`, `datenschutz-en.html`, `impressum.html`, `impressum-en.html`
+und den Ordner **`lib/`** (QR-Codes erzeugen und scannen – ohne ihn gibt es
+im Reiter Live kein Senden/Empfangen).
 
 Nicht ändern – Anpassungen gehören ins Original-Repository.
 
@@ -21,5 +23,5 @@ Nicht ändern – Anpassungen gehören ins Original-Repository.
 
 | | |
 |---|---|
-| Version | PitchPro 1.0.1 mit Kaderplaner-Brücke (Fix: doppelte Funktion matchResult) |
-| `index.html` SHA-256 | `330dc8a13a0cce43514c27e843e0e6f7250e72b82e9770569d51339f00866237` |
+| Version | PitchPro 1.0.1 mit Austausch per QR-Code und Verknüpfen mit Kaderplaner-Spieltagen (11.12.2026) |
+| `index.html` SHA-256 | `8b86b5652f61e7d50de2d557b143f20b610f85ea60f57239bdd2b271221d6f22` |

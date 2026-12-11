@@ -20,9 +20,9 @@
  * ------------------------------------------------------------------
  */
 
-// v3 (10.12.2026): Mannschaften & Trainingsgaeste. Die neue Nummer sorgt nur
+// v4 (11.12.2026): Farben, PitchPro-Verknuepfung. Die neue Nummer sorgt nur
 // dafuer, dass offene Seiten den Hinweis "Neue Fassung" zeigen.
-const CACHE = 'u11-kaderplaner-v3';
+const CACHE = 'u11-kaderplaner-v4';
 const NETZ_ZEITLIMIT_MS = 3000;
 
 /* Beim Installieren vorgeladen, damit der erste Start ohne Netz gelingt.

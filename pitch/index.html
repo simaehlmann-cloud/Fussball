@@ -3,8 +3,12 @@
 <head>
 <meta charset="utf-8" />
 <!-- Content-Security-Policy: PitchPro laedt nichts nach. Alles steckt in
-     dieser Datei, die App baut von sich aus keine Verbindung nach aussen auf. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' data: blob:; font-src 'self'; media-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'none'" />
+     dieser Datei, die App baut von sich aus keine Verbindung nach aussen auf.
+     'wasm-unsafe-eval' braucht der QR-Scanner (lib/pp-zxing.wasm, WebAssembly).
+     iOS 15 bis 16.3 kennt diesen Schluessel noch nicht und erlaubt WebAssembly
+     nur mit 'unsafe-eval' - deshalb stehen beide da. Geladen wird trotzdem nur
+     Eigenes ('self'). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' data: blob:; font-src 'self'; media-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'none'" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
 <meta name="theme-color" content="#111111" />
 <title>PitchPro</title>
@@ -301,6 +305,16 @@ button.sp:active { background:var(--surface2); }
   padding:12px 18px; border-radius:12px; font-weight:600; font-size:15px; z-index:30; opacity:0; pointer-events:none; transition:opacity .2s;
   max-width:90vw; text-align:center; }
 #toast.show { opacity:1; }
+/* Teilen per QR-Code: immer schwarz auf weiss, auch im dunklen Design */
+.qrbox { background:#fff; border-radius:16px; padding:10px; margin:4px auto 10px; max-width:520px; }
+.qrbox svg { display:block; width:100%; height:auto; }
+#scan { position:fixed; inset:0; z-index:40; background:#000; }
+#scan[hidden] { display:none; }
+#scan video { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
+#scan .scan-frame { position:absolute; left:50%; top:42%; width:min(72vw, 72vh, 420px); aspect-ratio:1; transform:translate(-50%, -50%);
+  border:3px solid rgba(255,255,255,.9); border-radius:22px; box-shadow:0 0 0 100vmax rgba(0,0,0,.45); }
+#scan .scan-bar { position:absolute; left:0; right:0; bottom:0; padding:16px 16px calc(var(--safe-b) + 18px); text-align:center; }
+#scan-tip { color:#fff; font-weight:700; font-size:17px; margin-bottom:12px; text-shadow:0 1px 3px #000; }
 </style>
 </head>
 <body>
@@ -319,6 +333,8 @@ button.sp:active { background:var(--surface2); }
 <div id="sheet" role="dialog" aria-modal="true"></div>
 <div id="toast"></div>
 <div id="onb" hidden></div>
+<div id="scan" hidden><video id="scan-v" playsinline muted autoplay></video><div class="scan-frame"></div>
+  <div class="scan-bar"><div id="scan-tip"></div><button class="btn" data-act="xScanStop" id="scan-x"></button></div></div>
 <input type="file" id="file-in" accept=".json,.csv,.txt,application/json,text/csv,text/plain,text/comma-separated-values" style="display:none" />
 
 <!-- Wird nur in den App-Builds (Android und iOS) von Cordova bereitgestellt.
@@ -352,6 +368,9 @@ const I18N = {
     settings: 'Einstellungen', language: 'Sprache', backup: 'Sicherung',
     backupExport: '📤 Sicherung exportieren', backupImport: '📥 Sicherung importieren',
     backupHint: 'Alle Teams und Spiele als Datei – z. B. für ein neues Handy.',
+    resetBtn: '🗑 Alle Daten löschen', resetQ: 'Alle Daten löschen?', resetOk: 'Endgültig alles löschen',
+    resetText: (t, m) => t + (t === 1 ? ' Team' : ' Teams') + ' und ' + m + (m === 1 ? ' Spiel' : ' Spiele') + ' werden von diesem Gerät gelöscht, dazu alle Einstellungen. Danach startet PitchPro wie neu. Das lässt sich nicht rückgängig machen – vorher am besten eine Sicherung exportieren.',
+    resetBackupFirst: '📤 Erst Sicherung exportieren',
     backupDone: 'Sicherung erstellt.', backupImported: (t, m) => t + ' Teams und ' + m + ' Spiele übernommen.',
     privacy: 'Datenschutz', imprint: 'Impressum',
     teamsTitle: 'Teams & Kader', newTeam: 'Neues Team', teamPh: 'z. B. TSV Hagen E1', myTeam: 'Mein Team', opponent: 'Gegner',
@@ -375,7 +394,18 @@ const I18N = {
     newTitle: 'Neues Spiel', oppPh: 'Vereinsname des Gegners',
     oppWithRoster: 'Gespeicherter Kader wird verwendet – Tore lassen sich einzelnen Spielern zuordnen.',
     oppNoRoster: 'Ohne Kader: Im Spiel genügt ein Tipp auf den Vereinsnamen.',
-    home: 'Heimspiel', away: 'Auswärtsspiel', format: 'Spielformat',
+    home: 'Heimspiel', away: 'Auswärtsspiel', format: 'Spielformat', matchData: 'Spieldaten', kickoffTime: 'Anpfiff',
+    proTitle: 'PitchPro Vollversion', proActive: 'Vollversion freigeschaltet – danke!',
+    proBuy: p => 'Vollversion kaufen' + (p ? ' – ' + p : ''), proRestore: 'Käufe wiederherstellen',
+    proBenefits: 'Einmal kaufen, kein Abo: beliebig viele Teams und Spiele, Statistik über die ganze Saison.',
+    proFreeInfo: (nt, nm, used) => 'Gratis-Version: ' + nt + ' Team und ' + nm + ' Spiele (' + used + ' von ' + nm + ' angelegt).',
+    proTeamLimit: 'In der Gratis-Version gibt es ein eigenes Team. Gegner-Teams sind unbegrenzt.',
+    proMatchLimit: 'Die drei Gratis-Spiele sind angelegt. Deine Spiele bleiben erhalten.',
+    proThanks: 'Danke! Die Vollversion ist freigeschaltet.', proPending: 'Kauf wartet auf Freigabe.',
+    proRestored: 'Vollversion wiederhergestellt.', proNothing: 'Kein Kauf gefunden.',
+    proError: 'Der App Store ist gerade nicht erreichbar.',
+    proTeamSkipped: 'Gratis-Version: Spiel ohne eigenes Team gespeichert.',
+    proTestHint: 'nur zum Testen', proTestNew: 'Neukunde', proTestLegacy: 'Altkäufer', proTestReset: 'Spielzähler auf 0',
     periods: 'Abschnitte', periodMin: 'Minuten pro Abschnitt', onField: 'Spieler auf dem Feld',
     subsTime: 'Wechsel & Spielzeit', remindEvery: 'Erinnerung alle', off: 'aus',
     fairPlay: 'Faire Spielzeit', fairPlayHint: 'Zeigt Spielzeiten und schlägt vor, wer raus und wer rein sollte.',
@@ -537,6 +567,9 @@ const I18N = {
     settings: 'Settings', language: 'Language', backup: 'Backup',
     backupExport: '📤 Export backup', backupImport: '📥 Import backup',
     backupHint: 'All teams and matches as a file – e.g. for a new phone.',
+    resetBtn: '🗑 Delete all data', resetQ: 'Delete all data?', resetOk: 'Delete everything for good',
+    resetText: (t, m) => t + (t === 1 ? ' team' : ' teams') + ' and ' + m + (m === 1 ? ' match' : ' matches') + ' will be deleted from this device, along with all settings. PitchPro then starts like new. This cannot be undone – best export a backup first.',
+    resetBackupFirst: '📤 Export a backup first',
     backupDone: 'Backup created.', backupImported: (t, m) => t + ' teams and ' + m + ' matches imported.',
     privacy: 'Privacy policy', imprint: 'Imprint',
     teamsTitle: 'Teams & squads', newTeam: 'New team', teamPh: 'e.g. Hagen U11', myTeam: 'My team', opponent: 'Opponent',
@@ -559,7 +592,18 @@ const I18N = {
     newTitle: 'New match', oppPh: 'Opponent club name',
     oppWithRoster: 'Saved squad is used – goals can be assigned to individual players.',
     oppNoRoster: 'No squad: during the match one tap on the club name is enough.',
-    home: 'Home', away: 'Away', format: 'Format',
+    home: 'Home', away: 'Away', format: 'Format', matchData: 'Match details', kickoffTime: 'Kick-off',
+    proTitle: 'PitchPro full version', proActive: 'Full version unlocked – thank you!',
+    proBuy: p => 'Buy full version' + (p ? ' – ' + p : ''), proRestore: 'Restore purchases',
+    proBenefits: 'One-time purchase, no subscription: unlimited teams and matches, statistics for the whole season.',
+    proFreeInfo: (nt, nm, used) => 'Free version: ' + nt + ' team and ' + nm + ' matches (' + used + ' of ' + nm + ' created).',
+    proTeamLimit: 'The free version includes one team of your own. Opponent teams are unlimited.',
+    proMatchLimit: 'Your three free matches have been created. They stay in the app.',
+    proThanks: 'Thank you! The full version is unlocked.', proPending: 'Purchase is waiting for approval.',
+    proRestored: 'Full version restored.', proNothing: 'No purchase found.',
+    proError: 'The App Store can’t be reached right now.',
+    proTeamSkipped: 'Free version: match saved without a team of your own.',
+    proTestHint: 'for testing only', proTestNew: 'New user', proTestLegacy: 'Previous buyer', proTestReset: 'Reset match count',
     periods: 'Periods', periodMin: 'Minutes per period', onField: 'Players on the pitch',
     subsTime: 'Subs & playing time', remindEvery: 'Reminder every', off: 'off',
     fairPlay: 'Fair playing time', fairPlayHint: 'Shows playing time and suggests who should come off and on.',
@@ -754,7 +798,7 @@ const BRIDGE_ORIGIN = location.origin && location.origin !== 'null' ? location.o
 let bridgeLastClock = null, bridgeLastReminder = '';
 const bridgeSent = {};   // matchId -> zuletzt gesendeter Stand (JSON)
 const bridgeCaps = { share: false };   // was der Kaderplaner nativ kann (kp:caps)
-const APP_VERSION = '1.0.1';   // gleich halten mit version="..." in config.xml
+const APP_VERSION = '1.2.0';   // gleich halten mit version="..." in config.xml
 const DEFAULT_SETTINGS = { periods: 2, periodMinutes: 25, playersOnField: 7, subIntervalMinutes: 0, fairPlay: false, assists: false };
 
 /* Kennungen: nur Buchstaben, Ziffern, _ und - (sie stehen in data-Attributen) */
@@ -824,6 +868,9 @@ function cleanMatch(m){
     events: evs, reminderAckMs: num(m.reminderAckMs, 0, 1e9, 0),
     manual: m.manual === true,
     kp: cleanKp(m.kp, known),
+    // per Code empfangen (Bericht 'r' oder Spieltag 'p'); subs/cards: war das enthalten?
+    recv: m.recv && typeof m.recv === 'object' ? { at: num(m.recv.at, 0, 9e15, 0), kind: m.recv.kind === 'p' ? 'p' : 'r',
+      subs: m.recv.subs !== false, cards: m.recv.cards !== false } : null,
     plan: (() => {
       if(!Array.isArray(m.plan)) return null;
       const out = m.plan.slice(0, 30).map(x => {
@@ -1231,6 +1278,7 @@ function teamStats(teamId, range){
       if(res > 0) r.w++; else if(res === 0) r.d++; else r.l++;
     });
     const subbedIn = new Set(m.events.filter(e => e.type === 'sub' && e.side === 'own').map(e => e.inId));
+    const noTimes = !!(m.recv && !m.recv.subs);   // empfangen ohne Wechsel: nur Tore und Karten zaehlen
     m.ownPlayers.forEach(p => {
       const kp = team && team.players.find(x => x.id === p.id);
       const a = P[p.id] || (P[p.id] = { id: p.id, name: kp ? kp.name : p.name, number: kp ? kp.number : p.number,
@@ -1238,9 +1286,12 @@ function teamStats(teamId, range){
         goals: 0, pens: 0, own: 0, assists: 0, yellow: 0, yellowRed: 0, red: 0 });
       const ps = st.stats[p.id];
       const started = m.startingIds.indexOf(p.id) !== -1;
-      a.squad++; a.possible += total; a.min += ps.played;
-      if(started) a.starts++;
-      if(started || subbedIn.has(p.id) || ps.played > 0) a.apps++;
+      a.squad++;
+      if(!noTimes){
+        a.possible += total; a.min += ps.played;
+        if(started) a.starts++;
+        if(started || subbedIn.has(p.id) || ps.played > 0) a.apps++;
+      }
       a.goals += ps.goals; a.pens += ps.pens; a.own += ps.own; a.assists += ps.assists;
       a.yellow += ps.yellow; a.yellowRed += ps.yellowRed; a.red += ps.red;
     });
@@ -1350,6 +1401,7 @@ function buildReport(m, nowGame){
   const subs = evs.filter(e => e.type === 'sub');
   if(subs.length){ L.push('', t.rSubs); subs.forEach(s => L.push(fmtMinute(s, pm) + '  ' + describe(m, s) + (s.side === 'opp' ? ' (' + m.oppName + ')' : ''))); }
   if(m.notesShare && m.notes && m.notes.trim()) L.push('', t.notes, m.notes.trim());
+  if(m.recv && !m.recv.subs) return L.join('\n');   // empfangen ohne Wechsel: Spielzeiten waeren falsch
   L.push('', t.playTimes(m.ownName));
   m.ownPlayers.slice().sort((a, b) => st.stats[b.id].played - st.stats[a.id].played)
     .forEach(p => L.push(pLabel(p) + ': ' + Math.round(st.stats[p.id].played / 60000) + ' min'));
@@ -1729,6 +1781,7 @@ const cur = () => STACK[STACK.length - 1];
 function go(route){ closeSheet(); STACK.push(route); render(true); navDone(); }
 function replace(route){ closeSheet(); STACK[STACK.length - 1] = route; render(true); navDone(); }
 function back(){
+  if(scanOpen()){ scanStop(); return true; }
   if(sheetOpen()){ closeSheet(); return true; }
   if(STACK.length > 1){ STACK.pop(); render(true); navDone(); return true; }
   return false;
@@ -1838,16 +1891,20 @@ function viewHome(){
       own.map(x => '<button class="chip' + (act && x.id === act.id ? ' on' : '') + '" data-act="pickTeam" data-id="' + x.id + '">' + esc(x.name) + '</button>').join('') +
       '</div>';
   }
+  // Mit eigenem Team steht dessen Name gross oben, "Spiel protokollieren" darunter
   h += '<div class="card" style="padding:20px">' +
-    (act && own.length > 1 ? '<div class="hint" style="margin:0 0 2px;font-weight:700;color:var(--green)">' + esc(act.name) + '</div>' : '') +
-    '<div style="font-size:26px;font-weight:900">' + esc(t.heroTitle) + '</div>' +
+    (act ? '<div style="font-size:28px;font-weight:900;line-height:1.15;overflow-wrap:anywhere">' + esc(act.name) + '</div>' +
+      '<div style="font-size:17px;font-weight:700;color:var(--green);margin-top:4px">' + esc(t.heroTitle) + '</div>'
+      : '<div style="font-size:26px;font-weight:900">' + esc(t.heroTitle) + '</div>') +
     '<div class="hint" style="font-size:15px;margin:6px 0 16px">' + esc(t.heroText) + '</div>' +
     (own.length ? '<button class="btn lg" data-act="newMatch">＋ ' + esc(t.newMatch) + '</button>'
                 : '<button class="btn lg" data-act="goTeams">' + esc(t.firstTeam) + '</button>') +
     '<div class="row2" style="margin-top:8px"><button class="btn soft" data-act="pasteMatchday">' + esc(t.pasteMatchday) + '</button>' +
     '<button class="btn soft" data-act="goTeams">' + esc(t.teamsBtn) + '</button></div>' +
     (act ? '<div class="row2" style="margin-top:8px"><button class="btn soft" data-act="goStats">' + esc(t.statsBtn) + '</button>' +
-      '<button class="btn soft" data-act="pastMatch">' + esc(t.pastMatch) + '</button></div>' : '') + '</div>';
+      '<button class="btn soft" data-act="pastMatch">' + esc(t.pastMatch) + '</button></div>' : '') +
+    '<button class="btn soft" data-act="xReceive" style="margin-top:8px">' + esc(t.xRecvBtn) + '</button></div>';
+  h += kpHomeHtml();
   const bk = backupDue();
   if(bk) h += '<div class="due" style="border-color:var(--line);background:var(--surface)"><h3 style="color:var(--text);font-size:17px">' + esc(t.backupDueTitle) + '</h3>' +
     '<div class="hint" style="margin:0 0 10px;font-size:14px">' + esc(bk.never ? t.backupNever(bk.n) : t.backupAgo(bk.days, bk.n)) + '</div>' +
@@ -2077,7 +2134,23 @@ function viewLive(r){
     // Gegner direkt unter der Tafel
     '<button class="oppbtn" data-act="opp"><span class="t1">' + esc(m.oppName) + '</span><span class="t2">' + esc(t.oppBar) + '</span></button>';
 
+  if(c.status === 'pre' && !m.manual){
+    if(m.recv && m.recv.kind === 'p') h += '<div class="next" style="margin-top:12px;color:var(--text)">' + esc(t.xHelperNote) + '</div>';
+    else h += '<button class="btn soft" data-act="xSend" data-k="p" style="margin-top:12px">' + esc(t.xSendPkgBtn) + '</button>' +
+      '<div class="hint">' + esc(t.xSendPkgHint) + '</div>';
+  }
   if(c.status === 'finished') h += '<div class="next" style="margin-top:12px;color:var(--text)">' + esc(t.editHint) + (m.manual ? ' ' + esc(t.editHintManual) : '') + '</div>';
+  // Spieldaten nachtraeglich aendern: Datum, Anpfiff, Gegner, Heim/Auswaerts
+  if(c.status === 'finished'){
+    const md = new Date(matchDate(m));
+    const hm = String(md.getHours()).padStart(2, '0') + ':' + String(md.getMinutes()).padStart(2, '0');
+    h += '<div class="sec"><h2>' + esc(t.matchData) + '</h2></div><div class="card stack">' +
+      '<div class="row2"><input class="in" type="date" id="match-date" aria-label="' + esc(t.pastDate) + '" value="' + esc(isoDay(md.getTime())) + '" />' +
+      '<input class="in" type="time" id="match-time" aria-label="' + esc(t.kickoffTime) + '" value="' + hm + '" /></div>' +
+      '<input class="in" id="match-opp" aria-label="' + esc(t.opponent) + '" placeholder="' + esc(t.oppPh) + '" value="' + esc(m.oppName) + '" />' +
+      '<div class="chips"><button class="chip' + (m.isHome ? ' on' : '') + '" data-act="setMatchHome" data-v="1">' + esc(t.home) + '</button>' +
+      '<button class="chip' + (!m.isHome ? ' on' : '') + '" data-act="setMatchHome" data-v="0">' + esc(t.away) + '</button></div></div>';
+  }
   if(c.status === 'finished' && st.score.own === st.score.opp && !m.shootout){
     h += '<div class="row2" style="margin-top:16px">' + (!m.extra && !m.manual ? '<button class="btn soft" data-act="extraTime">' + esc(t.extraTime) + '</button>' : '') +
       '<button class="btn soft" data-act="shootoutStart">' + esc(t.shootout) + '</button></div>';
@@ -2336,16 +2409,124 @@ function viewPlayer(r){
     const st = derive(m, m.clock.completedMs), ps = st.stats[a.id];
     const started = m.startingIds.indexOf(a.id) !== -1;
     const came = !started && (m.events.some(e => e.type === 'sub' && e.side === 'own' && e.inId === a.id) || ps.played > 0);
+    const noTimes = !!(m.recv && !m.recv.subs);
     const res = matchResult(m, st.score);
     const extra = (ps.goals ? ' · ⚽' + (ps.goals > 1 ? '×' + ps.goals : '') : '') + (ps.assists ? ' · ' + t.assistShort + (ps.assists > 1 ? '×' + ps.assists : '') : '') +
       (ps.yellow ? ' · 🟨' : '') + (ps.yellowRed ? ' · 🟨🟥' : '') + (ps.red ? ' · 🟥' : '');
     return '<button class="list-row" data-act="openMatch" data-id="' + m.id + '"><span class="res" style="background:' +
       (res > 0 ? 'var(--green)' : res === 0 ? '#7a7a7a' : 'var(--red)') + '">' + esc(res > 0 ? t.resW : res === 0 ? t.resD : t.resL) + '</span>' +
       '<span class="main"><div class="t1">' + esc((m.isHome ? '' : '@ ') + m.oppName) + '</div><div class="t2 num">' + fmtDate(matchDate(m)) + ' · ' +
-      esc(started ? t.started : came ? t.subbedIn : t.notUsed) + (started || came ? ' · ' + Math.round(ps.played / 60000) + ' min' : '') + esc(extra) + '</div></span>' +
+      esc(noTimes ? t.xInSquad : started ? t.started : came ? t.subbedIn : t.notUsed) + (!noTimes && (started || came) ? ' · ' + Math.round(ps.played / 60000) + ' min' : '') + esc(extra) + '</div></span>' +
       '<span class="big num">' + scoreText(m, st.score) + '</span></button>';
   }).join('') + '<div class="hint">' + esc(t.profileHint) + '</div>';
   return h;
+}
+
+/* Weiterempfehlen: nur EIN neutraler Link (download.html auf GitHub Pages leitet
+   jedes Handy in seinen Store). Apple erlaubt in der iOS-App keine Hinweise auf
+   andere Plattformen - deshalb steht hier weder "Android" noch ein Play-Link im Text. */
+const DOWNLOAD_URL = 'https://simaehlmann-cloud.github.io/pitchpro/download.html';
+const STORE_IOS = 'https://apps.apple.com/app/id6821731497';
+const STORE_ANDROID = 'https://play.google.com/store/apps/details?id=de.pitchpro.app';
+function rateHref(){
+  const plat = window.cordova && window.cordova.platformId;
+  if(plat === 'ios') return 'itms-apps://itunes.apple.com/app/id6821731497?action=write-review';
+  if(plat === 'android') return 'market://details?id=de.pitchpro.app';
+  return /iPhone|iPad|Macintosh/.test(navigator.userAgent) ? STORE_IOS + '?action=write-review' : STORE_ANDROID;
+}
+/* Feedback per E-Mail: Version und Geraet stehen schon drin */
+function feedbackHref(){
+  const t = T();
+  const plat = (window.cordova && window.cordova.platformId) || 'web';
+  const os = (navigator.userAgent.match(/Android [\d.]+|(?:iPhone|CPU) OS [\d_]+|iPad/) || [''])[0].replace(/_/g, '.');
+  return 'mailto:smaehlmann.appdev@gmail.com?subject=' + encodeURIComponent(t.feedbackSubject) +
+    '&body=' + encodeURIComponent(t.feedbackBody(APP_VERSION + ' · ' + plat + (os ? ' · ' + os : '')));
+}
+
+/* ---------------------------------------------------------------------
+   VOLLVERSION - nur in der iOS-App
+   Im App Store ist PitchPro ab 1.2.0 kostenlos, die Vollversion ist ein
+   In-App-Kauf (0,99 €). Gratis: ein eigenes Team und drei Spiele.
+   Wer PitchPro vorher als Kauf-App bezahlt hat, behaelt die Vollversion.
+   Erkannt an der Build-Nummer, mit der die App urspruenglich geladen wurde
+   (AppTransaction.originalAppVersion = CFBundleVersion = Laufnummer des
+   iOS-Workflows). Android (Play Store: Kauf-App), Web und die Einbettung
+   im Kaderplaner sind immer die Vollversion.
+   Gesperrt wird nur, wenn StoreKit sicher "nicht gekauft" meldet - ohne
+   Netz oder bei einem Fehler bleibt alles offen.
+--------------------------------------------------------------------- */
+// Letzter iOS-Build aus der Zeit als Kauf-App: Workflow-Lauf 42 (= 1.1.2).
+// NIE aendern - sonst verlieren Kaeufer die Vollversion oder Neue bekommen sie.
+const PAID_LAST_BUILD = 42;
+const FREE_TEAMS = 1, FREE_MATCHES = 3;
+const PRO = { state: 'unknown', env: '', price: '', busy: false, verTaps: 0, showTest: false };
+(function(){ try { const c = localStorage.getItem('pp_pro'); if(c === 'pro' || c === 'free') PRO.state = c; } catch(e){} })();
+const proGated = () => !EMBEDDED && !!(window.cordova && window.cordova.platformId === 'ios');
+const proApi = () => window.PpStore || null;
+const isPro = () => !proGated() || PRO.state === 'pro';
+const isFree = () => proGated() && PRO.state === 'free';
+// Zaehler fuer angelegte Spiele. Bewusst nicht in "Alle Daten loeschen" enthalten.
+const freeUsed = () => { try { return Math.max(0, parseInt(localStorage.getItem('pp_free_used') || '0', 10) || 0); } catch(e){ return 0; } };
+function freeCount(){ if(isPro()) return; try { localStorage.setItem('pp_free_used', String(freeUsed() + 1)); } catch(e){} }
+const ownTeamCount = () => DB.teams.filter(x => x.isOwn).length;
+function needProTeam(){ if(isFree() && ownTeamCount() >= FREE_TEAMS){ showPaywall('team'); return true; } return false; }
+function needProMatch(){ if(isFree() && freeUsed() >= FREE_MATCHES){ showPaywall('match'); return true; } return false; }
+const proTest = () => { try { return localStorage.getItem('pp_pro_test') || ''; } catch(e){ return ''; } };
+
+function proApply(st){
+  if(!st || typeof st !== 'object') return;
+  const env = String(st.environment || '');
+  if(env) PRO.env = env;
+  let legacy = false;
+  if(env === 'Production'){
+    const b = parseInt(String(st.originalAppVersion || ''), 10);
+    legacy = isFinite(b) && b > 0 && b <= PAID_LAST_BUILD;
+  } else if(env && proTest() === 'legacy'){
+    legacy = true;   // TestFlight/Sandbox meldet immer "1.0" - Altkaeufer nur per Testschalter
+  }
+  let state = PRO.state;
+  if(st.purchased === true || legacy) state = 'pro';
+  else if(env && !st.unverified) state = 'free';
+  if(state !== PRO.state){
+    PRO.state = state;
+    try { localStorage.setItem('pp_pro', state); } catch(e){}
+    if(cur().v === 'about' || cur().v === 'home') render(false);
+  }
+}
+function proCheck(){
+  const api = proGated() && proApi();
+  if(!api) return;
+  api.status().then(proApply).catch(() => {});
+  if(!PRO.price) api.price().then(r => { if(r && r.price){ PRO.price = String(r.price).slice(0, 20); if(cur().v === 'about') render(false); } }).catch(() => {});
+}
+function proButtons(){
+  const t = T();
+  return '<button class="btn" data-act="proBuy">' + esc(t.proBuy(PRO.price)) + '</button>' +
+    '<button class="btn soft" data-act="proRestore" style="margin-top:8px">' + esc(t.proRestore) + '</button>';
+}
+function showPaywall(reason){
+  const t = T();
+  openSheet(t.proTitle, reason === 'team' ? t.proTeamLimit : t.proMatchLimit,
+    '<div class="hint" style="margin:0 2px 12px">' + esc(t.proBenefits) + '</div>' + proButtons());
+}
+function aboutPro(){
+  if(!proGated()) return '';
+  const t = T();
+  let h = '<div class="sec"><h2>' + esc(t.proTitle) + '</h2></div><div class="card stack">';
+  if(PRO.state === 'pro') h += '<div class="hint" style="margin:0">✓ ' + esc(t.proActive) + '</div>' +
+    '<button class="btn soft" data-act="proRestore">' + esc(t.proRestore) + '</button>';
+  else h += '<div class="hint" style="margin:0">' + esc(t.proFreeInfo(FREE_TEAMS, FREE_MATCHES, Math.min(freeUsed(), FREE_MATCHES))) + '</div>' +
+    '<div class="hint" style="margin:0">' + esc(t.proBenefits) + '</div>' + proButtons();
+  // Testschalter nur ausserhalb des echten App Store (TestFlight/Sandbox),
+  // sichtbar nach 7x Tippen auf die Versionsnummer
+  if(PRO.showTest && PRO.env && PRO.env !== 'Production'){
+    const v = proTest();
+    h += '<div class="hint" style="margin:6px 0 0">Test (' + esc(PRO.env) + '): ' + esc(t.proTestHint) + '</div><div class="chips">' +
+      '<button class="chip' + (v !== 'legacy' ? ' on' : '') + '" data-act="proTestSet" data-v="">' + esc(t.proTestNew) + '</button>' +
+      '<button class="chip' + (v === 'legacy' ? ' on' : '') + '" data-act="proTestSet" data-v="legacy">' + esc(t.proTestLegacy) + '</button>' +
+      '<button class="chip" data-act="proTestReset">' + esc(t.proTestReset) + '</button></div>';
+  }
+  return h + '</div>';
 }
 
 /* ----- Ueber PitchPro ----- */
@@ -2355,9 +2536,13 @@ function viewAbout(){
   const sec = (title, items) => '<div class="sec"><h2>' + esc(title) + '</h2></div><div class="card about">' +
     items.map(x => '<p>' + x + '</p>').join('') + '</div>';
   return '<div class="card about-head"><img src="image.png" alt="" width="72" height="72" /><div><div class="ah1">PitchPro</div>' +
-    '<div class="hint" style="margin:2px 0 0">' + esc(t.aboutTag) + '</div><div class="hint" style="margin:4px 0 0">' + esc(t.version) + ' ' + APP_VERSION + '</div></div></div>' +
+    '<div class="hint" style="margin:2px 0 0">' + esc(t.aboutTag) + '</div><div class="hint" style="margin:4px 0 0" data-act="verTap">' + esc(t.version) + ' ' + APP_VERSION + '</div></div></div>' +
+    aboutPro() +
     t.aboutSections.map(x => sec(x[0], x[1])).join('') +
     '<button class="btn soft" data-act="onbShow" style="margin-top:18px">' + esc(t.onbAgain) + '</button>' +
+    '<button class="btn soft" data-act="recommend" style="margin-top:8px">' + esc(t.recommend) + '</button>' +
+      '<a class="btn soft" style="text-decoration:none;margin-top:8px" href="' + rateHref() + '">' + esc(t.rate) + '</a>' +
+      '<a class="btn soft" style="text-decoration:none;margin-top:8px" href="' + feedbackHref() + '">' + esc(t.feedback) + '</a>' +
     '<div class="row2" style="margin-top:18px"><a class="btn ghost" style="text-decoration:none" href="' + (LANG === 'de' ? 'datenschutz.html' : 'datenschutz-en.html') + '">' + esc(t.privacy) + '</a>' +
     '<a class="btn ghost" style="text-decoration:none" href="' + (LANG === 'de' ? 'impressum.html' : 'impressum-en.html') + '">' + esc(t.imprint) + '</a></div>';
 }
@@ -2377,15 +2562,24 @@ function viewReport(r){
     (shootoutScore(m) ? '<div class="ht" style="color:var(--text)">' + esc(t.soShort) + ' ' + scoreText(m, shootoutScore(m)) + '</div>' : m.extra ? '<div class="ht">' + esc(t.aetLong) + '</div>' : '') +
     '<div class="dt">' + fmtDate(matchDate(m), { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }) + '</div></div>' +
     '<button class="btn lg" data-act="shareReport" style="margin-top:14px">' + esc(t.shareReport) + '</button>' +
-    '<button class="btn soft" data-act="shareImage" style="margin-top:8px">' + esc(t.shareImage) + '</button>';
+    '<button class="btn soft" data-act="shareImage" style="margin-top:8px">' + esc(t.shareImage) + '</button>' +
+    '<button class="btn soft" data-act="xSend" data-k="r" style="margin-top:8px">' + esc(t.xSendBtn) + '</button>';
+  const noTimes = !!(m.recv && !m.recv.subs);
+  if(m.recv && m.recv.kind === 'r') h += '<div class="hint" style="text-align:center">' + esc(t.xReceivedNote + (noTimes ? ' – ' + t.xNoSubsNote : '')) + '</div>';
   if(m.clock.status !== 'finished') h += '<button class="btn soft" data-act="back" style="margin-top:8px">' + esc(t.backToGame) + '</button>';
-  else h += '<button class="btn ghost" data-act="editMatch" style="margin-top:8px">' + esc(t.editMatch) + '</button>';
+  else {
+    const tm = teamById(m.ownTeamId), own = tm && tm.isOwn;
+    h += '<div class="row2" style="margin-top:8px"><button class="btn ghost" data-act="editMatch">' + esc(t.editMatch) + '</button>' +
+      '<button class="btn ghost" data-act="assignTeam" data-id="' + m.id + '">' + esc(t.assignTeam) + '</button></div>' +
+      '<div class="hint" style="text-align:center">' + esc(t.assignCur(own ? tm.name : t.assignNone)) + '</div>' +
+      kpReportHtml(m);
+  }
   h += '<div class="sec"><h2>' + esc(t.events) + '</h2></div>' + (m.events.length ? '<div class="card" style="padding:4px 14px">' +
     sortEvents(m.events).map(e => '<div class="ev"><span class="mi num">' + fmtMinute(e, m) + '</span><span class="tx">' + esc(describe(m, e)) +
       (e.side === 'opp' && e.type !== 'goal' && e.playerId ? ' (' + esc(m.oppName) + ')' : '') + '</span></div>').join('') + '</div>' : '<div class="empty">' + esc(t.noEvents) + '</div>');
   if(m.notes && m.notes.trim()) h += '<div class="sec"><h2>' + esc(t.notes) + '</h2></div><div class="card"><div class="notes-view">' + esc(m.notes) + '</div>' +
     '<button class="toggle" data-act="notesShare"><span style="flex:1;font-size:15px">' + esc(t.notesInReport) + '</span><span class="sw' + (m.notesShare ? ' on' : '') + '"><i></i></span></button></div>';
-  h += '<div class="sec"><h2>' + esc(t.playTimes(m.ownName)) + '</h2></div><div class="card">' +
+  if(!noTimes) h += '<div class="sec"><h2>' + esc(t.playTimes(m.ownName)) + '</h2></div><div class="card">' +
     m.ownPlayers.slice().sort((a, b) => st.stats[b.id].played - st.stats[a.id].played).map(p => {
       const ms = st.stats[p.id].played;
       return '<div class="pt"><div class="r"><span>' + esc(pLabel(p)) + '</span><span class="num">' + Math.round(ms / 60000) + ' min</span></div>' +
@@ -2614,6 +2808,8 @@ document.addEventListener('visibilitychange', () => { if(document.visibilityStat
    Kaderplaner. kp = { matchId, names: { name(klein) -> Kaderplaner-ID } } oder null */
 function prepareFromMatchday(md, kp){
   const t = T();
+  if(!DB.teams.some(x => x.name.toLowerCase() === String(md.team || '').toLowerCase()) && needProTeam()) return;
+  if(needProMatch()) return;
   const { team, created } = mergeTeam(md.team, md.players.map(p => ({ name: p.name, number: p.number, keeper: p.keeper })), true);
   team.isOwn = true;
   DB.activeTeamId = team.id;
@@ -2666,8 +2862,12 @@ const A = {
       '<button class="btn soft" data-act="backupImport" style="margin-top:8px">' + esc(t.backupImport) + '</button>' +
       '<div class="hint">' + esc(t.backupHint) + '</div>' +
       '<button class="btn soft" data-act="goAbout" style="margin-top:16px">ⓘ ' + esc(t.aboutTitle) + '</button>' +
+      '<button class="btn soft" data-act="recommend" style="margin-top:8px">' + esc(t.recommend) + '</button>' +
+      '<a class="btn soft" style="text-decoration:none;margin-top:8px" href="' + rateHref() + '">' + esc(t.rate) + '</a>' +
+      '<a class="btn soft" style="text-decoration:none;margin-top:8px" href="' + feedbackHref() + '">' + esc(t.feedback) + '</a>' +
       '<div class="row2" style="margin-top:8px"><a class="btn ghost" style="text-decoration:none" href="' + (LANG === 'de' ? 'datenschutz.html' : 'datenschutz-en.html') + '">' + esc(t.privacy) + '</a>' +
-      '<a class="btn ghost" style="text-decoration:none" href="' + (LANG === 'de' ? 'impressum.html' : 'impressum-en.html') + '">' + esc(t.imprint) + '</a></div>');
+      '<a class="btn ghost" style="text-decoration:none" href="' + (LANG === 'de' ? 'impressum.html' : 'impressum-en.html') + '">' + esc(t.imprint) + '</a></div>' +
+      '<button class="btn ghost" data-act="resetAsk" style="margin-top:24px;color:var(--red)">' + esc(t.resetBtn) + '</button>');
   },
   lang(el){
     if(el.dataset.v === LANG && !sheetOpen()) return;
@@ -2688,7 +2888,7 @@ const A = {
   fieldView(){ FIELD_VIEW = !FIELD_VIEW; try { localStorage.setItem('pp_field', FIELD_VIEW ? '1' : '0'); } catch(e){} render(false); },
   goPlayer(el){ const r = cur(); go({ v: 'player', team: r.id, id: el.dataset.id, range: r.range }); },
   statsOpp(el){ const r = cur(); r.opp = r.opp === el.dataset.k ? null : el.dataset.k; render(false); },
-  pastMatch(){ const d = newDraft(); d.past = true; d.date = isoDay(Date.now()); go(d); },
+  pastMatch(){ if(needProMatch()) return; const d = newDraft(); d.past = true; d.date = isoDay(Date.now()); go(d); },
   editMatch(){ const r = cur(); go({ v: 'live', id: r.id, edit: true }); },
   async shareImage(){
     const m = curMatch(); if(!m) return;
@@ -2759,10 +2959,25 @@ const A = {
     pickFile(data => {
       if(data && data.kind === 'pitchpro-backup') importBackup(data);
       else if(data && data.kind === 'squads') importSquads(data);
+      else if(data && data.kind === 'pitchpro-share' && typeof data.code === 'string') xchHandleText(data.code);
       else toast(T().importError);
     });
   },
   goTeams: () => go({ v: 'teams' }),
+  resetAsk(){
+    const t = T();
+    openSheet(t.resetQ, t.resetText(DB.teams.length, DB.matches.length),
+      '<button class="btn soft" data-act="backupExport">' + esc(t.resetBackupFirst) + '</button>' +
+      '<button class="btn danger" data-act="resetDo" style="margin-top:8px">' + esc(t.resetOk) + '</button>');
+  },
+  resetDo(){
+    // Alles von PitchPro auf diesem Geraet: Daten und Einstellungen. Nur die Sprache bleibt.
+    try { scanStop(); } catch(e){}
+    try { const ln = notifyApi(); if(ln && ln.cancelAll) ln.cancelAll(); } catch(e){}
+    // Feste Liste statt Praefix: im Kaderplaner teilen sich mehrere Apps denselben Speicher
+    [DATA_KEY, 'pp_theme', 'pp_fold', 'pp_field', 'pp_onboarding_done', 'pp_xopts'].forEach(k => { try { localStorage.removeItem(k); } catch(e){} });
+    location.reload();
+  },
   backupLater(){ DB.backupSnoozeUntil = Date.now() + 14 * 86400000; save(); render(false); },
   goStats(el){
     const at = activeTeam();
@@ -2783,7 +2998,7 @@ const A = {
       if(w !== 'abbruch') toast(T().csvDone);
     } catch(e){ toast(String(e && e.message || e)); }
   },
-  newMatch: () => go(newDraft()),
+  newMatch: () => { if(!needProMatch()) go(newDraft()); },
   openMatch(el){
     const m = matchById(el.dataset.id);
     if(m) go({ v: m.clock.status === 'finished' ? 'report' : 'live', id: m.id });
@@ -2814,6 +3029,7 @@ const A = {
   createTeam(){
     const name = $('new-team').value.trim();
     if(!name) return;
+    if(cur().newOwn !== false && needProTeam()) return;
     const team = { id: uid(), name: name.slice(0, 50), isOwn: cur().newOwn !== false, players: [] };
     DB.teams.push(team);
     if(team.isOwn) DB.activeTeamId = team.id;   // neue eigene Mannschaft gleich auswaehlen
@@ -2839,6 +3055,7 @@ const A = {
   importInto(el){
     const ctx = sheetCtx; if(!ctx) return;
     let team = el.dataset.id ? teamById(el.dataset.id) : null;
+    if(!team && needProTeam()) return;
     if(!team){ team = { id: uid(), name: ctx.base, isOwn: true, players: [] }; DB.teams.push(team); DB.activeTeamId = team.id; }
     const n = mergeIntoTeam(team, ctx.players);
     save(); closeSheet(); toast(T().playersImported(n, team.name));
@@ -2928,6 +3145,34 @@ const A = {
   },
   pickOpp(el){ const d = cur(); const o = teamById(el.dataset.id); d.oppId = o.id; d.oppName = o.name; render(false); },
   setHome(el){ cur().isHome = el.dataset.v === '1'; render(false); },
+  proBuy(){
+    const t = T(), api = proApi();
+    if(!api){ toast(t.proError); return; }
+    if(PRO.busy) return; PRO.busy = true;
+    api.buy().then(r => {
+      if(r && r.purchased){
+        PRO.state = 'pro'; try { localStorage.setItem('pp_pro', 'pro'); } catch(e){}
+        closeSheet(); toast(t.proThanks); render(false);
+      } else if(r && r.pending) toast(t.proPending);
+    }).catch(() => toast(t.proError)).then(() => { PRO.busy = false; });
+  },
+  proRestore(){
+    const t = T(), api = proApi();
+    if(!api){ toast(t.proError); return; }
+    if(PRO.busy) return; PRO.busy = true;
+    api.restore().then(st => {
+      proApply(st);
+      if(PRO.state === 'pro'){ closeSheet(); toast(t.proRestored); render(false); } else toast(t.proNothing);
+    }).catch(() => toast(t.proError)).then(() => { PRO.busy = false; });
+  },
+  verTap(){ if(++PRO.verTaps >= 7 && PRO.env && PRO.env !== 'Production'){ PRO.showTest = true; render(false); } },
+  proTestSet(el){
+    try { if(el.dataset.v) localStorage.setItem('pp_pro_test', el.dataset.v); else localStorage.removeItem('pp_pro_test'); } catch(e){}
+    PRO.state = 'unknown'; try { localStorage.removeItem('pp_pro'); } catch(e){}
+    proCheck(); render(false);
+  },
+  proTestReset(){ try { localStorage.removeItem('pp_free_used'); } catch(e){} render(false); },
+  setMatchHome(el){ patchMatch(cur().id, m => Object.assign({}, m, { isHome: el.dataset.v === '1' })); render(false); },
   preset(el){ const p = PRESETS[+el.dataset.i]; Object.assign(cur().settings, { periods: p[1], periodMinutes: p[2], playersOnField: p[3] }); render(false); },
   step(el){
     const s = cur().settings, k = el.dataset.k;
@@ -2941,6 +3186,7 @@ const A = {
     teamById(d.ownId).players.forEach(p => { if(!d.roles[p.id]) d.roles[p.id] = 'start'; }); render(false); },
   setKeeperDraft(el){ const d = cur(); d.keeperId = d.keeperId === el.dataset.id ? null : el.dataset.id; render(false); },
   startMatch(){
+    if(needProMatch()) return;
     const d = cur(), team = teamById(d.ownId);
     const players = team.players.filter(p => role(d, p.id) !== 'absent').map(p => ({ id: p.id, name: p.name, number: p.number }));
     const opp = d.oppId ? teamById(d.oppId) : null;
@@ -2974,6 +3220,7 @@ const A = {
       DB.matches.unshift(m);
       DB.lastSettings = Object.assign({}, d.settings);
     }
+    freeCount();
     save();
     replace({ v: 'live', id: m.id });
   },
@@ -3292,6 +3539,12 @@ function importSquads(data){
   const t = T();
   const list = teamsFromSquadFile(data);
   if(!list.length){ toast(t.importError); return; }
+  // Gratis-Version: nur so viele neue eigene Teams, wie noch frei sind
+  if(isFree()){
+    const known = n => DB.teams.some(x => x.name.toLowerCase() === n.toLowerCase());
+    const fresh = list.filter(k => !known(k.name)).length;
+    if(fresh && ownTeamCount() + fresh > FREE_TEAMS){ showPaywall('team'); return; }
+  }
   list.forEach(k => {
     const { team } = mergeTeam(k.name, k.players, true, k.tb);
     // Haken aus TacticBoard 1:1 uebernehmen, auch bei bekannten Spielern
@@ -3299,6 +3552,784 @@ function importSquads(data){
   });
   save(); render(false); toast(t.importedTeams(list.length));
 }
+
+/* ---------------------------------------------------------------------
+   AUSTAUSCH ZWISCHEN ZWEI PITCHPRO-APPS - OHNE SERVER
+   Der Inhalt steckt vollstaendig im Code: Spiel als JSON -> deflate ->
+   Base64url, davor "PP1R." (Spielbericht) bzw. "PP1P." (Spieltag fuer
+   Helfer). Wege: QR-Code (in der App scannen), Nachricht (Code einfuegen),
+   Datei (.json mit kind "pitchpro-share"). Nichts verlaesst das Geraet
+   ausser ueber das Teilen-Menue.
+
+   Spielbericht  (R): Tore immer; Karten, Wechsel/Spielzeiten, Notizen,
+                      Gegnerspieler waehlbar. Namen: Vornamen, Nummern, voll.
+   Spieltag      (P): dieselbe Spiel-ID und Spieler-IDs wie beim Trainer.
+                      Der Helfer protokolliert, schickt den Bericht zurueck,
+                      beim Trainer wird er zusammengefuehrt (gleiche ID).
+   Bibliotheken (lib/pp-share.js, lib/pp-zxing.js + .wasm, lib/pp-scan.js)
+   werden erst bei Bedarf geladen. Im Kaderplaner muss der Ordner lib/ mit nach pitch/.
+--------------------------------------------------------------------- */
+const XCH_RE = /PP1([RP])\.([A-Za-z0-9_-]{8,})/;
+const XCH_QR_MAX = 1700;   // Zeichen - darueber wird der QR-Code zu dicht zum Abscannen
+const XCH_DEF = {
+  names: 'first',
+  r: { cards: true, subs: true, notes: false, opp: true },
+  p: { lineup: true, reminders: true, plan: true, assists: true, opp: true, notes: false }
+};
+let XOPT = (function(){
+  let s = null;
+  try { s = JSON.parse(localStorage.getItem('pp_xopts') || 'null'); } catch(e){ s = null; }
+  const o = JSON.parse(JSON.stringify(XCH_DEF));
+  if(s && typeof s === 'object'){
+    if(['first', 'number', 'full'].indexOf(s.names) !== -1) o.names = s.names;
+    ['r', 'p'].forEach(k => { if(s[k] && typeof s[k] === 'object') Object.keys(o[k]).forEach(x => { if(typeof s[k][x] === 'boolean') o[k][x] = s[k][x]; }); });
+  }
+  return o;
+})();
+function saveXopt(){ try { localStorage.setItem('pp_xopts', JSON.stringify(XOPT)); } catch(e){} }
+
+const libLoads = {};
+function loadLib(name){
+  if(!libLoads[name]) libLoads[name] = new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'lib/' + name + '.js';
+    s.onload = () => res();
+    s.onerror = () => { delete libLoads[name]; s.remove(); rej(new Error(T().xLibMissing)); };
+    document.head.appendChild(s);
+  });
+  return libLoads[name];
+}
+const b64u = {
+  enc(bytes){
+    let s = '';
+    for(let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  },
+  dec(str){
+    const s = atob(str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4));
+    const b = new Uint8Array(s.length);
+    for(let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+    return b;
+  }
+};
+async function xchEncode(kind, payload){
+  await loadLib('pp-share');
+  const raw = window.fflate.strToU8(JSON.stringify(payload));
+  return 'PP1' + kind + '.' + b64u.enc(window.fflate.deflateSync(raw, { level: 9 }));
+}
+async function xchDecode(text){
+  const x = XCH_RE.exec(String(text || '').replace(/\s+/g, ''));
+  if(!x) return null;
+  await loadLib('pp-share');
+  const json = window.fflate.strFromU8(window.fflate.inflateSync(b64u.dec(x[2])));
+  const p = JSON.parse(json);
+  if(!p || typeof p !== 'object' || p.v !== 1 || !p.m) throw new Error(T().xBadCode);
+  p.k = x[1] === 'P' ? 'p' : 'r';
+  p.m = xchUnpack(p.m);
+  if(!p.m) throw new Error(T().xBadCode);
+  return p;
+}
+
+/* Namen fuer den Empfaenger: Vornamen (doppelte mit Initiale), Nummern oder voll */
+function xchNames(players, mode){
+  const out = {};
+  const first = p => p.name.split(' ')[0];
+  const count = {};
+  players.forEach(p => { const f = first(p).toLowerCase(); count[f] = (count[f] || 0) + 1; });
+  players.forEach((p, i) => {
+    if(mode === 'full') out[p.id] = p.name;
+    else if(mode === 'number') out[p.id] = p.number != null ? '#' + p.number : T().xPlayerN(i + 1);
+    else {
+      const parts = p.name.split(' ');
+      out[p.id] = count[first(p).toLowerCase()] > 1 && parts[1] ? parts[0] + ' ' + parts[1][0] + '.' : parts[0];
+    }
+  });
+  return out;
+}
+/* Kompakte Form fuer den Code: Spieler als [id, name, nr], Ereignisse als
+   Arrays mit Spieler-Index statt ID, Zeiten in Sekunden. Spieler-IDs bleiben
+   erhalten (Zusammenfuehren beim Trainer), Ereignis-IDs werden neu vergeben -
+   doppelte Ereignisse erkennt das Zusammenfuehren am Inhalt. */
+const XEV = { goal: 'g', card: 'c', sub: 's', keeper: 'k' };
+const XKIND = { normal: 'n', penalty: 'p', ownGoal: 'o' }, XCARD = { yellow: 'y', yellowRed: 'yr', red: 'r' };
+const inv = o => Object.keys(o).reduce((a, k) => (a[o[k]] = k, a), {});
+function xchPack(m){
+  const all = m.ownPlayers.concat(m.oppPlayers), idx = {};
+  all.forEach((p, i) => { idx[p.id] = i; });
+  const ix = id => id != null && id in idx ? idx[id] : -1;
+  const sec = v => Math.round((v || 0) / 1000);
+  const x = Object.assign({}, m);
+  x.ownPlayers = m.ownPlayers.map(p => [p.id, p.name, p.number]);
+  x.oppPlayers = m.oppPlayers.map(p => [p.id, p.name, p.number]);
+  x.startingIds = m.startingIds.map(ix).filter(i => i >= 0);
+  x.keeperId = ix(m.keeperId);
+  if(m.plan) x.plan = m.plan.map(s => [s.min, s.outs.map(ix), s.ins.map(ix)]);
+  x.events = m.events.map(e => {
+    const a = [XEV[e.type], e.side === 'opp' ? 1 : 0, e.period, sec(e.periodMs), sec(e.gameMs)];
+    if(e.type === 'goal') a.push(XKIND[e.kind] || 'n', ix(e.playerId), ix(e.assistId));
+    else if(e.type === 'card') a.push(XCARD[e.card], ix(e.playerId));
+    else if(e.type === 'sub') a.push(ix(e.outId), ix(e.inId));
+    else a.push(ix(e.playerId));
+    if(e.brk) a.push(e.brk);
+    return a;
+  });
+  delete x.reminderAckMs; delete x.kp;
+  return x;
+}
+function xchUnpack(x){
+  if(!x || typeof x !== 'object' || !Array.isArray(x.ownPlayers) || !Array.isArray(x.events)) return null;
+  const pl = a => Array.isArray(a) ? { id: a[0], name: a[1], number: a[2] } : null;
+  const m = Object.assign({}, x);
+  m.ownPlayers = x.ownPlayers.map(pl).filter(Boolean);
+  m.oppPlayers = (Array.isArray(x.oppPlayers) ? x.oppPlayers : []).map(pl).filter(Boolean);
+  const all = m.ownPlayers.concat(m.oppPlayers);
+  const id = i => typeof i === 'number' && all[i] ? all[i].id : null;
+  const T_ = inv(XEV), K_ = inv(XKIND), C_ = inv(XCARD);
+  m.startingIds = (Array.isArray(x.startingIds) ? x.startingIds : []).map(id).filter(Boolean);
+  m.keeperId = id(x.keeperId);
+  m.plan = Array.isArray(x.plan) ? x.plan.map(s => Array.isArray(s) ? { min: s[0], outs: (s[1] || []).map(id), ins: (s[2] || []).map(id), st: 'open' } : null).filter(Boolean) : null;
+  m.events = x.events.map(a => {
+    if(!Array.isArray(a)) return null;
+    const e = { id: uid(), type: T_[a[0]], side: a[1] === 1 ? 'opp' : 'own', period: a[2], periodMs: (a[3] || 0) * 1000, gameMs: (a[4] || 0) * 1000 };
+    let rest = a.slice(5);
+    if(e.type === 'goal'){ e.kind = K_[rest[0]] || 'normal'; e.playerId = id(rest[1]); e.assistId = id(rest[2]); rest = rest.slice(3); }
+    else if(e.type === 'card'){ e.card = C_[rest[0]]; e.playerId = id(rest[1]); rest = rest.slice(2); }
+    else if(e.type === 'sub'){ e.outId = id(rest[0]); e.inId = id(rest[1]); rest = rest.slice(2); }
+    else if(e.type === 'keeper'){ e.playerId = id(rest[0]); rest = rest.slice(1); }
+    else return null;
+    if(rest[0] === 'ht' || rest[0] === 'ft') e.brk = rest[0];
+    return e;
+  }).filter(Boolean);
+  return m;
+}
+/* Spiel fuer den Versand zuschneiden - nur, was angehakt ist */
+function xchMatch(m, kind){
+  const o = XOPT[kind];
+  const withOpp = o.opp && m.oppPlayers.length > 0;
+  const nm = xchNames(m.ownPlayers, XOPT.names), on = xchNames(m.oppPlayers, XOPT.names);
+  const ownIds = new Set(m.ownPlayers.map(p => p.id));
+  const keepId = id => id && (ownIds.has(id) || withOpp) ? id : null;
+  const x = {
+    id: m.id, createdAt: m.createdAt, kickoffAt: m.kickoffAt || null, ownTeamId: m.ownTeamId, ownName: m.ownName, oppName: m.oppName,
+    isHome: m.isHome, ownPlayers: m.ownPlayers.map(p => ({ id: p.id, name: nm[p.id], number: p.number })),
+    oppPlayers: withOpp ? m.oppPlayers.map(p => ({ id: p.id, name: on[p.id], number: p.number })) : [],
+    startingIds: m.startingIds, keeperId: m.keeperId, settings: Object.assign({}, m.settings),
+    notes: o.notes && m.notes ? m.notes : '', notesShare: !!(o.notes && m.notes)
+  };
+  if(kind === 'p'){
+    // Spieltag fuer Helfer: noch nicht angepfiffen, dieselben IDs wie beim Trainer
+    x.clock = Clock.fresh(); x.events = []; x.kickoffAt = null;
+    if(!o.lineup){ x.startingIds = []; x.keeperId = null; }
+    if(!o.reminders){ x.settings.subIntervalMinutes = 0; x.settings.fairPlay = false; }
+    if(!o.assists) x.settings.assists = false;
+    if(o.plan && o.lineup && m.plan) x.plan = m.plan.map(s => ({ min: s.min, outs: s.outs, ins: s.ins, st: 'open' }));
+  } else {
+    x.clock = Object.assign({}, m.clock);
+    // laufende Uhr einfrieren: beim Empfaenger soll sie nicht weiterlaufen
+    if(x.clock.status === 'running'){ x.clock.periodElapsedMs = Clock.periodElapsed(m.clock, Date.now()); x.clock.status = 'paused'; x.clock.runningSince = null; }
+    x.manual = m.manual; x.extra = m.extra; x.shootout = m.shootout;
+    x.events = m.events.filter(e => e.type === 'goal' || (e.type === 'card' && o.cards) || ((e.type === 'sub' || e.type === 'keeper') && o.subs))
+      .map(e => {
+        const c = Object.assign({}, e);
+        ['playerId', 'assistId', 'outId', 'inId'].forEach(k => { if(k in c) c[k] = keepId(c[k]); });
+        return c;
+      }).filter(e => e.type !== 'sub' || e.inId);
+    x.settings.subIntervalMinutes = 0; x.settings.fairPlay = false;
+  }
+  return { v: 1, inc: Object.assign({}, o, { names: XOPT.names }), m: xchPack(x) };
+}
+function xchTitle(m){ return (m.isHome ? m.ownName : m.oppName) + ' – ' + (m.isHome ? m.oppName : m.ownName); }
+
+/* ----- Senden ----- */
+function openSendSheet(kind){
+  const t = T(), m = curMatch(); if(!m) return;
+  const o = XOPT[kind];
+  const sw = (k, label, hint) => '<button class="toggle" data-act="xOpt" data-kind="' + kind + '" data-k="' + k + '"><span style="flex:1"><div style="font-size:16px;font-weight:600">' +
+    esc(label) + '</div>' + (hint ? '<div class="hint" style="margin:2px 0 0">' + esc(hint) + '</div>' : '') + '</span><span class="sw' + (o[k] ? ' on' : '') + '"><i></i></span></button>';
+  let h = '<div class="hint" style="margin:0 2px 6px;font-weight:700">' + esc(t.xWhat) + '</div><div class="card" style="padding:4px 14px;margin-bottom:14px">';
+  if(kind === 'r'){
+    h += '<div class="toggle" style="cursor:default"><span style="flex:1;font-size:16px;font-weight:600">' + esc(t.xGoals) + '</span><span class="hint" style="margin:0">' + esc(t.xAlways) + '</span></div>';
+    if(m.events.some(e => e.type === 'card')) h += sw('cards', t.xCards);
+    h += sw('subs', t.xSubs, t.xSubsHint);
+    if(m.notes && m.notes.trim()) h += sw('notes', t.xNotes);
+    if(m.oppPlayers.length) h += sw('opp', t.xOpp);
+  } else {
+    h += sw('lineup', t.xLineup, t.xLineupHint);
+    if(m.settings.subIntervalMinutes || m.settings.fairPlay) h += sw('reminders', t.xReminders);
+    if(m.plan && m.plan.length) h += sw('plan', t.xPlan);
+    if(m.settings.assists) h += sw('assists', t.xAssists);
+    if(m.oppPlayers.length) h += sw('opp', t.xOppSquad);
+    if(m.notes && m.notes.trim()) h += sw('notes', t.xNotes);
+  }
+  h += '</div><div class="hint" style="margin:0 2px 6px;font-weight:700">' + esc(t.xNamesTitle) + '</div><div class="chips" style="margin-bottom:4px">' +
+    [['first', t.xNamesFirst], ['number', t.xNamesNumber], ['full', t.xNamesFull]].map(([v, l]) =>
+      '<button class="chip' + (XOPT.names === v ? ' on' : '') + '" data-act="xNames" data-kind="' + kind + '" data-v="' + v + '">' + esc(l) + '</button>').join('') + '</div>' +
+    '<div class="hint" style="margin-bottom:14px">' + esc(t.xNamesHint) + '</div>' +
+    '<button class="btn" data-act="xQr" data-kind="' + kind + '">' + esc(t.xQrBtn) + '</button>' +
+    '<button class="btn soft" data-act="xMsg" data-kind="' + kind + '" style="margin-top:8px">' + esc(t.xMsgBtn) + '</button>' +
+    '<button class="btn soft" data-act="xFile" data-kind="' + kind + '" style="margin-top:8px">' + esc(t.xFileBtn) + '</button>' +
+    '<div class="hint">' + esc(kind === 'p' ? t.xPkgHint : t.xNeedsApp) + '</div>';
+  openSheet(kind === 'p' ? t.xSendPkgTitle : t.xSendTitle, xchTitle(m), h, { xKind: kind });
+}
+function qrSvg(code){
+  const qr = window.qrcode(0, code.length > 1100 ? 'L' : 'M');
+  qr.addData(code, 'Byte'); qr.make();
+  const n = qr.getModuleCount(), q = 4, size = n + 2 * q;
+  let d = '';
+  for(let r = 0; r < n; r++){
+    for(let c = 0; c < n; c++){
+      if(!qr.isDark(r, c)) continue;
+      let w = 1; while(c + w < n && qr.isDark(r, c + w)) w++;   // Laeufe zusammenfassen - kleineres SVG
+      d += 'M' + (c + q) + ' ' + (r + q) + 'h' + w + 'v1h-' + w + 'z';
+      c += w - 1;
+    }
+  }
+  return '<svg viewBox="0 0 ' + size + ' ' + size + '" xmlns="http://www.w3.org/2000/svg" shape-rendering="crispEdges" role="img" aria-label="QR-Code">' +
+    '<rect width="' + size + '" height="' + size + '" fill="#fff"/><path d="' + d + '" fill="#000"/></svg>';
+}
+async function xchCodeFor(kind){
+  const m = curMatch(); if(!m) return null;
+  try { return { m, code: await xchEncode(kind === 'p' ? 'P' : 'R', xchMatch(m, kind)) }; }
+  catch(e){ toast(String(e && e.message || e)); return null; }
+}
+function xchMessage(kind, m, code){
+  const t = T();
+  const st = derive(m, Clock.game(m.clock, Date.now()));
+  const head = kind === 'p' ? t.xMsgHeadPkg + '\n' + xchTitle(m)
+    : t.xMsgHead + '\n' + xchTitle(m) + '  ' + scoreText(m, st.score) + '\n' + fmtDate(matchDate(m));
+  return head + '\n\n' + t.xMsgHow + '\n\n' + code;
+}
+
+/* ----- Empfangen ----- */
+let XCH_PENDING = null;   // entschluesselter Inhalt, bis der Nutzer waehlt
+async function xchHandleText(text){
+  const t = T();
+  let p = null;
+  try { p = await xchDecode(text); }
+  catch(e){ toast(e && e.message === t.xLibMissing ? t.xLibMissing : t.xBadCode); return; }
+  if(!p){ toast(t.xNoCode); return; }
+  const m = cleanMatch(p.m);
+  if(!m){ toast(t.xBadCode); return; }
+  const inc = p.inc && typeof p.inc === 'object' ? p.inc : {};
+  m.recv = { at: Date.now(), kind: p.k, subs: p.k === 'p' || inc.subs !== false, cards: p.k === 'p' || inc.cards !== false };
+  // Kader: vorhandenes eigenes Team mit gleichem Namen vorauswaehlen, sonst nicht speichern
+  const same = DB.teams.find(tm => tm.isOwn && tm.name.trim().toLowerCase() === m.ownName.trim().toLowerCase());
+  XCH_PENDING = { kind: p.k, m, team: same ? same.id : 'none' };
+  xchOffer();
+}
+/* Kandidaten zum Zusammenfuehren: gleiches Spiel (ID) oder gleicher Gegner bzw. Tag */
+function xchCandidates(inc){
+  const day = 3 * 86400000, opp = inc.oppName.trim().toLowerCase();
+  return DB.matches.filter(x => x.id !== inc.id && (Math.abs(matchDate(x) - matchDate(inc)) <= day ||
+    (x.oppName.trim().toLowerCase() === opp && Math.abs(matchDate(x) - matchDate(inc)) <= 14 * day))).slice(0, 4);
+}
+/* Auswahl "Kader": nicht speichern / als neues Team / einem eigenen Team zuordnen */
+function xchTeamBlock(x){
+  const t = T(), own = DB.teams.filter(tm => tm.isOwn);
+  if(x.team !== 'none' && x.team !== 'new' && !teamById(x.team)) x.team = 'none';
+  const chip = (v, l) => '<button class="chip' + (x.team === v ? ' on' : '') + '" data-act="xTeam" data-v="' + esc(v) + '">' + esc(l) + '</button>';
+  return '<div class="hint" style="margin:14px 2px 6px;font-weight:700">' + esc(t.xSquadTitle(x.m.ownPlayers.length)) + '</div><div class="chips">' +
+    chip('none', t.xSquadNone) + own.map(tm => chip(tm.id, '→ ' + tm.name)).join('') + chip('new', t.xSquadNew()) + '</div>' +
+    (x.team === 'new' ? '<label class="hint" for="x-teamname" style="display:block;margin:10px 2px 4px">' + esc(t.xTeamName) + '</label>' +
+      '<input id="x-teamname" class="in" maxlength="50" value="' + esc(x.name != null ? x.name : x.m.ownName) + '">' : '') +
+    '<div class="hint" style="margin-bottom:14px">' + esc(x.team === 'none' ? t.xSquadNoneHint : x.team === 'new' ? t.xSquadNewHint : t.xSquadAssignHint) + '</div>';
+}
+/* Kader anwenden: Team anlegen oder Spieler einem Team zuordnen (Nummer, sonst Vorname).
+   Spieler-IDs im Spiel werden auf die IDs des Teams umgestellt - dann zaehlt die Statistik richtig. */
+function xchApplyTeam(m, sel, name){
+  if(!sel || sel === 'none') return m;
+  // Gratis-Version mit schon einem Team: Spiel ohne Team uebernehmen
+  if(sel === 'new' && isFree() && ownTeamCount() >= FREE_TEAMS){ setTimeout(() => toast(T().proTeamSkipped), 400); return m; }
+  const mx = JSON.parse(JSON.stringify(m));
+  if(sel === 'new'){
+    const nm = String(name == null ? '' : name).trim().slice(0, 50) || mx.ownName.slice(0, 50);
+    // Spieler-IDs, die schon in einem anderen Team stecken, bekommen neue IDs
+    const taken = new Set(); DB.teams.forEach(tm => tm.players.forEach(q => taken.add(q.id)));
+    const map = {};
+    mx.ownPlayers.forEach(p => { map[p.id] = taken.has(p.id) ? uid() : p.id; });
+    const mp = id => id && map[id] ? map[id] : id;
+    if(Object.keys(map).some(k => map[k] !== k)){
+      mx.ownPlayers = mx.ownPlayers.map(p => Object.assign({}, p, { id: mp(p.id) }));
+      mx.events = mx.events.map(e => { const c = Object.assign({}, e); ['playerId', 'assistId', 'outId', 'inId'].forEach(k => { if(c[k] && c.side !== 'opp') c[k] = mp(c[k]); }); return c; });
+      mx.startingIds = mx.startingIds.map(mp); mx.keeperId = mp(mx.keeperId);
+      if(mx.plan) mx.plan = mx.plan.map(st => Object.assign({}, st, { outs: st.outs.map(mp), ins: st.ins.map(mp) }));
+    }
+    mx.ownName = nm;
+    const team = { id: uid(), name: nm, isOwn: true,
+      players: mx.ownPlayers.map(p => ({ id: p.id, name: p.name, number: p.number, keeper: p.id === mx.keeperId, sel: true })) };
+    DB.teams.push(team);
+    if(!activeTeam()) DB.activeTeamId = team.id;
+    mx.ownTeamId = team.id;
+    return cleanMatch(mx) || mx;
+  }
+  const team = teamById(sel); if(!team) return m;
+  const first = n => String(n || '').split(' ')[0].toLowerCase();
+  const used = new Set(), map = {};
+  mx.ownPlayers.forEach(p => {
+    const free = q => !used.has(q.id);
+    const hit = team.players.find(q => q.id === p.id && free(q)) ||
+      // Rueckennummer nur, wenn der Name passt oder nur Nummern geteilt wurden ("#9") -
+      // sonst wuerde beim Umhaengen zwischen eigenen Teams aus Jonas (9) z. B. Hannes (9)
+      (p.number != null && team.players.find(q => q.number === p.number && free(q) && (p.name.charAt(0) === '#' || first(q.name) === first(p.name)))) ||
+      (p.name.charAt(0) !== '#' && team.players.find(q => first(q.name) === first(p.name) && free(q)));
+    if(hit){ used.add(hit.id); map[p.id] = hit.id; return; }
+    const np = { id: team.players.some(q => q.id === p.id) ? uid() : p.id, name: p.name, number: p.number, keeper: p.id === mx.keeperId, sel: true };
+    team.players.push(np); used.add(np.id); map[p.id] = np.id;
+  });
+  const mp = id => id && map[id] ? map[id] : id;
+  mx.ownPlayers = mx.ownPlayers.map(p => { const q = team.players.find(z => z.id === map[p.id]); return { id: map[p.id], name: q ? q.name : p.name, number: q ? q.number : p.number }; });
+  mx.events = mx.events.map(e => { const c = Object.assign({}, e); ['playerId', 'assistId', 'outId', 'inId'].forEach(k => { if(c[k]) c[k] = mp(c[k]); }); return c; });
+  mx.startingIds = mx.startingIds.map(mp); mx.keeperId = mp(mx.keeperId);
+  if(mx.plan) mx.plan = mx.plan.map(st => Object.assign({}, st, { outs: st.outs.map(mp), ins: st.ins.map(mp) }));
+  mx.ownTeamId = team.id; mx.ownName = team.name;
+  return cleanMatch(mx) || m;
+}
+let ASSIGN = null;
+function assignOffer(){
+  const t = T(), x = ASSIGN; if(!x) return;
+  const m = matchById(x.id); if(!m){ ASSIGN = null; return; }
+  x.m = m;
+  openSheet(t.assignTeam, xchTitle(m) + ' · ' + fmtDate(matchDate(m)),
+    xchTeamBlock(x) + '<button class="btn lg" data-act="assignDo">' + esc(t.assignDo) + '</button>');
+}
+function xchOffer(){
+  const t = T(), x = XCH_PENDING; if(!x) return;
+  const m = x.m, same = matchById(m.id);
+  const st = derive(m, m.clock.status === 'finished' ? m.clock.completedMs : Clock.game(m.clock, Date.now()));
+  const sub = xchTitle(m) + (x.kind === 'r' ? '  ' + scoreText(m, st.score) : '') + ' · ' + fmtDate(matchDate(m));
+  let h = '';
+  if(x.kind === 'p'){
+    h += '<div class="hint" style="margin:0 2px 12px">' + esc(t.xPkgInfo(m.ownPlayers.length)) + '</div>';
+    if(same){
+      h += '<div class="hint" style="margin:0 2px 10px;color:var(--amber);font-weight:700">' + esc(t.xPkgExists) + '</div>' +
+        act('xOpenSame', t.xOpenMatch, '');
+      if(same.clock.status === 'pre' && !same.events.length) h += act('xTakePkg', t.xPkgReplace, t.xPkgReplaceHint);
+    } else h += xchTeamBlock(x) + '<button class="btn lg" data-act="xTakePkg">' + esc(t.xPkgTake) + '</button>';
+  } else {
+    h += '<div class="hint" style="margin:0 2px 12px">' + esc(t.xRepInfo(m.events.filter(e => e.type === 'goal').length, x.m.recv.subs, x.m.recv.cards)) + '</div>';
+    if(same){
+      h += '<div class="hint" style="margin:0 2px 10px;font-weight:700">' + esc(t.xSameMatch) + '</div>' +
+        act('xMergeSame', t.xMergeAdd, t.xMergeAddHint, '', ' data-mode="add"') +
+        act('xMergeSame', t.xMergeReplace, t.xMergeReplaceHint, '', ' data-mode="replace"');
+    } else {
+      h += xchTeamBlock(x) + '<button class="btn lg" data-act="xSaveNew">' + esc(t.xSaveNew) + '</button>';
+      const cand = xchCandidates(m);
+      if(cand.length) h += '<div class="hint" style="margin:16px 2px 6px;font-weight:700">' + esc(t.xOrMerge) + '</div>' +
+        cand.map(c => act('xMergeInto', xchTitle(c), fmtDate(matchDate(c)) + ' · ' + t.xMergeAddHint, '', ' data-id="' + c.id + '"')).join('');
+    }
+  }
+  openSheet(x.kind === 'p' ? t.xRecvPkgTitle : t.xRecvRepTitle, sub, h, { xRecv: true });
+}
+
+/* Ereignisse zweier Aufzeichnungen desselben Spiels zusammenfuehren.
+   mode 'add': fehlende Ereignisse ergaenzen, eigene bleiben.
+   mode 'replace': Ereignisse und Uhr aus dem empfangenen Bericht. */
+function xchMerge(target, inc, mode){
+  const tgt = JSON.parse(JSON.stringify(target));
+  const first = n => String(n || '').split(' ')[0].toLowerCase();
+  const map = {};
+  const assign = (list, incoming) => {
+    incoming.forEach(p => {
+      const hit = list.find(q => q.id === p.id) ||
+        (p.number != null && list.find(q => q.number === p.number)) ||
+        (p.name.charAt(0) !== '#' && list.find(q => first(q.name) === first(p.name)));
+      if(hit){ map[p.id] = hit.id; return; }
+      const id = list.some(q => q.id === p.id) ? uid() : p.id;
+      list.push({ id, name: p.name, number: p.number });
+      map[p.id] = id;
+    });
+  };
+  assign(tgt.ownPlayers, inc.ownPlayers);
+  assign(tgt.oppPlayers, inc.oppPlayers);
+  const mp = id => id ? (map[id] || null) : null;
+  const evs = inc.events.map(e => {
+    const c = Object.assign({}, e);
+    ['playerId', 'assistId', 'outId', 'inId'].forEach(k => { if(k in c) c[k] = mp(c[k]); });
+    return c;
+  });
+  const takeClock = mode === 'replace' || tgt.clock.status === 'pre' || (tgt.clock.status !== 'finished' && inc.clock.status === 'finished');
+  if(takeClock){
+    tgt.clock = Object.assign({}, inc.clock); tgt.kickoffAt = inc.kickoffAt || tgt.kickoffAt;
+    tgt.extra = inc.extra; if(inc.manual) tgt.manual = true;
+  }
+  if(mode === 'replace'){
+    tgt.events = evs;
+    if(inc.shootout) tgt.shootout = inc.shootout;
+  } else {
+    const same = (a, b) => a.id === b.id || (a.type === b.type && a.side === b.side && (a.kind || '') === (b.kind || '') &&
+      (a.card || '') === (b.card || '') && (a.playerId || '') === (b.playerId || '') && (a.outId || '') === (b.outId || '') &&
+      (a.inId || '') === (b.inId || '') && Math.abs(a.gameMs - b.gameMs) <= 120000);
+    const add = evs.filter(e => !tgt.events.some(x => same(x, e)));
+    const cap = tgt.clock.status === 'finished' ? tgt.clock.completedMs : Infinity;
+    add.forEach(e => { if(tgt.events.some(x => x.id === e.id)) e.id = uid(); e.gameMs = Math.min(e.gameMs, cap); });
+    tgt.events = tgt.events.concat(add);
+    if(!tgt.shootout && inc.shootout) tgt.shootout = inc.shootout;
+  }
+  if((!tgt.startingIds.length || mode === 'replace') && inc.startingIds.length){
+    tgt.startingIds = inc.startingIds.map(mp).filter(Boolean); tgt.keeperId = mp(inc.keeperId) || tgt.keeperId;
+  }
+  const nt = (inc.notes || '').trim();
+  if(nt && (tgt.notes || '').indexOf(nt) === -1) tgt.notes = ((tgt.notes || '').trim() ? tgt.notes.trim() + '\n\n' : '') + nt;
+  if(tgt.recv) tgt.recv = Object.assign({}, tgt.recv, { subs: tgt.recv.subs || inc.recv.subs, cards: tgt.recv.cards || inc.recv.cards });
+  return cleanMatch(tgt) || target;
+}
+function xchStore(m){
+  m = kpAfterReceive(m);
+  const i = DB.matches.findIndex(x => x.id === m.id);
+  if(i === -1) DB.matches.push(m); else DB.matches[i] = m;
+  DB.matches.sort((a, b) => matchDate(b) - matchDate(a));
+  save();
+}
+function xchOpen(m){ STACK = [{ v: 'home' }]; go({ v: m.clock.status === 'finished' ? 'report' : 'live', id: m.id }); }
+
+/* ----- QR-Code scannen (Kamera in der App) ----- */
+const SCAN = { stream: null, raf: 0, busy: false, det: null, zx: null, canvas: null, last: 0 };
+/* Reihenfolge der Leser:
+   1. BarcodeDetector - eingebauter Scanner (Android-WebView). Am robustesten.
+   2. ZXing (lib/pp-zxing.js + pp-zxing.wasm) - iOS hat keinen BarcodeDetector.
+      jsQR allein schaffte dort die dichten Bericht-Codes (rund 110 x 110 Felder)
+      vom Bildschirm eines anderen Geraets praktisch nie; ZXing schon.
+   3. jsQR (lib/pp-scan.js) - nur falls WebAssembly nicht startet. */
+function libBytes(path){
+  return fetch(path).then(r => { if(!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
+    .catch(() => new Promise((res, rej) => {   // Fallback, falls fetch das lokale Schema nicht kann
+      const x = new XMLHttpRequest(); x.open('GET', path); x.responseType = 'arraybuffer';
+      x.onload = () => x.response && x.response.byteLength ? res(x.response) : rej(new Error('leer'));
+      x.onerror = () => rej(new Error('xhr')); x.send();
+    }));
+}
+let zxingP = null;
+function zxingLoad(){
+  if(!zxingP) zxingP = (async () => {
+    if(typeof WebAssembly !== 'object') throw new Error('kein WebAssembly');
+    await loadLib('pp-zxing');
+    const bin = await libBytes('lib/pp-zxing.wasm');
+    // wasmBinary + locateFile: die Bibliothek wuerde sonst aus dem Netz (CDN) laden
+    await window.ZXingWASM.prepareZXingModule({ overrides: { wasmBinary: bin, locateFile: f => 'lib/' + f }, fireImmediately: true });
+    return window.ZXingWASM;
+  })().catch(e => { zxingP = null; throw e; });
+  return zxingP;
+}
+async function scanPrepare(){
+  if('BarcodeDetector' in window){
+    try {
+      const f = await window.BarcodeDetector.getSupportedFormats();
+      if(f.indexOf('qr_code') !== -1){ SCAN.det = new window.BarcodeDetector({ formats: ['qr_code'] }); return; }
+    } catch(e){}
+  }
+  try { SCAN.zx = await zxingLoad(); return; } catch(e){}
+  await loadLib('pp-scan');
+}
+async function scanStart(){
+  const t = T();
+  closeSheet();
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ toast(t.xNoCamera); return; }
+  $('scan').hidden = false; $('scan-tip').textContent = t.xScanTip; $('scan-x').textContent = t.xScanCancel;
+  try {
+    const libP = scanPrepare();
+    // Full HD: die Bericht-Codes sind dicht, jedes Pixel mehr pro QR-Feld hilft
+    SCAN.stream = await navigator.mediaDevices.getUserMedia({ audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+    if($('scan').hidden){ scanStop(); return; }   // inzwischen abgebrochen
+    const v = $('scan-v');
+    v.srcObject = SCAN.stream;
+    await v.play();
+    await libP;
+    scanLoop();
+  } catch(e){
+    scanStop();
+    toast(e && (e.name === 'NotAllowedError' || e.name === 'SecurityError') ? t.xCamDenied : e && e.message === t.xLibMissing ? t.xLibMissing : t.xNoCamera);
+  }
+}
+function scanLoop(){
+  if(!SCAN.stream) return;
+  SCAN.raf = requestAnimationFrame(scanLoop);
+  const now = performance.now();
+  if(SCAN.busy || now - SCAN.last < 160) return;
+  const v = $('scan-v');
+  if(v.readyState < 2 || !v.videoWidth) return;
+  SCAN.last = now; SCAN.busy = true;
+  scanFrame(v).then(txt => {
+    SCAN.busy = false;
+    if(!txt || !SCAN.stream) return;
+    if(XCH_RE.test(txt)){ vibrate(40); scanStop(); xchHandleText(txt); }
+    else $('scan-tip').textContent = T().xScanOther;
+  }, () => { SCAN.busy = false; });
+}
+async function scanFrame(v){
+  if(SCAN.det){ const r = await SCAN.det.detect(v); return r && r[0] ? r[0].rawValue : null; }
+  if(!SCAN.zx && !window.jsQR) return null;
+  // mittiges Quadrat in voller Kamera-Aufloesung (hoechstens 1080 px) - der Code
+  // liegt meist mittig, und verkleinern wuerde die feinen QR-Felder verwischen
+  const s = Math.min(v.videoWidth, v.videoHeight), k = Math.min(1, 1080 / s), w = Math.round(s * k);
+  const c = SCAN.canvas || (SCAN.canvas = document.createElement('canvas'));
+  if(c.width !== w){ c.width = w; c.height = w; }
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(v, (v.videoWidth - s) / 2, (v.videoHeight - s) / 2, s, s, 0, 0, w, w);
+  const img = g.getImageData(0, 0, w, w);
+  if(SCAN.zx){
+    const z = await SCAN.zx.readBarcodes(img, { formats: ['QRCode'], tryHarder: true, maxNumberOfSymbols: 1 });
+    return z && z[0] && z[0].isValid ? z[0].text : null;
+  }
+  const r = window.jsQR(img.data, w, w, { inversionAttempts: 'dontInvert' });
+  return r ? r.data : null;
+}
+function scanStop(){
+  cancelAnimationFrame(SCAN.raf); SCAN.busy = false;
+  if(SCAN.stream){ SCAN.stream.getTracks().forEach(tr => { try { tr.stop(); } catch(e){} }); SCAN.stream = null; }
+  const v = $('scan-v'); if(v){ try { v.pause(); } catch(e){} v.srcObject = null; }
+  $('scan').hidden = true;
+}
+const scanOpen = () => !$('scan').hidden;
+document.addEventListener('visibilitychange', () => { if(document.hidden && scanOpen()) scanStop(); });
+
+Object.assign(A, {
+  xSend(el){ openSendSheet(el.dataset.k === 'p' ? 'p' : 'r'); },
+  xTeam(el){
+    const x = XCH_PENDING || ASSIGN; if(!x) return;
+    if($('x-teamname')) x.name = $('x-teamname').value;
+    x.team = el.dataset.v;
+    if(XCH_PENDING) xchOffer(); else assignOffer();
+  },
+  recommend(){
+    const t = T();
+    shareText(t.recommendText + '\n\n' + DOWNLOAD_URL, 'PitchPro');
+  },
+  assignTeam(el){
+    const m = matchById(el.dataset.id); if(!m) return;
+    ASSIGN = { id: m.id, m, team: teamById(m.ownTeamId) && teamById(m.ownTeamId).isOwn ? m.ownTeamId : 'none', name: null };
+    assignOffer();
+  },
+  assignDo(){
+    const x = ASSIGN; if(!x) return;
+    const m = matchById(x.id); if(!m){ ASSIGN = null; closeSheet(); return; }
+    if($('x-teamname')) x.name = $('x-teamname').value;
+    let res = m;
+    if(x.team === 'none') res = Object.assign({}, m, { ownTeamId: null });
+    else if(x.team !== m.ownTeamId) res = xchApplyTeam(m, x.team, x.name);
+    const i = DB.matches.findIndex(y => y.id === m.id); if(i !== -1) DB.matches[i] = res;
+    ASSIGN = null; save(); closeSheet(); toast(T().assigned); render(true);
+  },
+  xOpt(el){ const k = el.dataset.kind, o = XOPT[k]; if(!o || !(el.dataset.k in o)) return; o[el.dataset.k] = !o[el.dataset.k]; saveXopt(); openSendSheet(k); },
+  xNames(el){ XOPT.names = el.dataset.v; saveXopt(); openSendSheet(el.dataset.kind); },
+  async xQr(el){
+    const kind = el.dataset.kind, t = T();
+    const r = await xchCodeFor(kind); if(!r) return;
+    if(r.code.length > XCH_QR_MAX){ toast(t.xTooBig); return; }
+    openSheet(t.xQrTitle, xchTitle(r.m), '<div class="qrbox">' + qrSvg(r.code) + '</div>' +
+      '<div class="hint" style="text-align:center;font-size:15px">' + esc(t.xQrHow) + '</div>' +
+      '<button class="btn soft" data-act="xSend" data-k="' + kind + '" style="margin-top:12px">' + esc(t.xBackToOptions) + '</button>');
+  },
+  async xMsg(el){
+    const kind = el.dataset.kind;
+    const r = await xchCodeFor(kind); if(!r) return;
+    closeSheet();
+    shareText(xchMessage(kind, r.m, r.code), xchTitle(r.m));
+  },
+  async xFile(el){
+    const kind = el.dataset.kind, t = T();
+    const r = await xchCodeFor(kind); if(!r) return;
+    closeSheet();
+    try {
+      await saveFile({ app: 'PitchPro', kind: 'pitchpro-share', v: 1, type: kind === 'p' ? 'matchday' : 'report', title: xchTitle(r.m), code: r.code },
+        fileName((kind === 'p' ? t.xFilePkg : t.xFileRep) + '_' + r.m.ownName + '_' + r.m.oppName));
+    } catch(e){ toast(String(e && e.message || e)); }
+  },
+  xReceive(){
+    const t = T();
+    openSheet(t.xRecvTitle, t.xRecvSub,
+      act('xScan', t.xScanBtn, t.xScanHint) + act('xPasteOpen', t.xPasteBtn, t.xPasteHint) + act('xFileOpen', t.xFileOpenBtn, t.xFileOpenHint));
+  },
+  xScan(){ scanStart(); },
+  xScanStop(){ scanStop(); },
+  xPasteOpen(){
+    const t = T();
+    openSheet(t.xPasteBtn, t.xPasteHint, '<textarea class="in" id="x-text" placeholder="PP1R.…"></textarea>' +
+      (navigator.clipboard && navigator.clipboard.readText ? '<button class="btn soft" data-act="clipboardTo" data-target="x-text" style="margin-top:8px">' + esc(t.fromClipboard) + '</button>' : '') +
+      '<button class="btn" data-act="xPasteDo" style="margin-top:8px">' + esc(t.xOpenCode) + '</button>');
+  },
+  xPasteDo(){ const v = $('x-text') ? $('x-text').value : ''; xchHandleText(v); },
+  xFileOpen(){
+    closeSheet();
+    pickFile((data, text) => {
+      if(data && data.kind === 'pitchpro-share' && typeof data.code === 'string') xchHandleText(data.code);
+      else if(XCH_RE.test(String(text || '').replace(/\s+/g, ''))) xchHandleText(text);
+      else if(data && data.kind === 'pitchpro-backup') importBackup(data);
+      else toast(T().xNoCode);
+    });
+  },
+  xTakePkg(){
+    const x = XCH_PENDING; if(!x || x.kind !== 'p') return;
+    if($('x-teamname')) x.name = $('x-teamname').value;
+    const m = xchApplyTeam(x.m, x.team, x.name); m.createdAt = Date.now();
+    XCH_PENDING = null;
+    const i = DB.matches.findIndex(y => y.id === m.id);
+    if(i === -1) DB.matches.unshift(m); else DB.matches[i] = m;
+    save(); toast(T().xPkgTaken); xchOpen(m);
+  },
+  xOpenSame(){ const x = XCH_PENDING; const m = x && matchById(x.m.id); XCH_PENDING = null; if(m) xchOpen(m); else closeSheet(); },
+  xSaveNew(){
+    const x = XCH_PENDING; if(!x) return;
+    if($('x-teamname')) x.name = $('x-teamname').value;
+    XCH_PENDING = null;
+    const m = xchApplyTeam(x.m, x.team, x.name);
+    xchStore(m); toast(T().xSaved); xchOpen(m);
+  },
+  xMergeSame(el){
+    const x = XCH_PENDING; if(!x) return;
+    const tgt = matchById(x.m.id); if(!tgt) return;
+    XCH_PENDING = null;
+    const res = xchMerge(tgt, x.m, el.dataset.mode === 'replace' ? 'replace' : 'add');
+    xchStore(res); toast(T().xMerged); xchOpen(res);
+  },
+  xMergeInto(el){
+    const x = XCH_PENDING; if(!x) return;
+    const tgt = matchById(el.dataset.id); if(!tgt) return;
+    XCH_PENDING = null;
+    const res = xchMerge(tgt, x.m, 'add');
+    xchStore(res); toast(T().xMerged); xchOpen(res);
+  }
+});
+
+Object.assign(I18N.de, {
+  kpLinkBtn: '🔗 Mit Kaderplaner-Spieltag verknüpfen', kpLinkTitle: 'Kaderplaner-Spieltag wählen',
+  kpLinkSub: 'Ergebnis, Torschützen und Spielminuten gehen dann an diesen Spieltag.',
+  kpNoCand: 'Kein freier Spieltag im Kaderplaner – dort zuerst anlegen.',
+  kpLinked: (n, total) => 'Verknüpft – ' + n + ' von ' + total + ' Spielern zugeordnet.',
+  kpLinkedTo: s => '🔗 Im Kaderplaner: ' + s, kpLinkedUnknown: 'Spieltag nicht (mehr) vorhanden',
+  kpUnmapped: s => 'Nicht zugeordnet (fehlen im Kaderplaner): ' + s,
+  kpChange: 'Verknüpfung ändern', kpUnlink: 'Verknüpfung lösen',
+  kpUnlinked: 'Verknüpfung gelöst. Das Ergebnis im Kaderplaner bleibt stehen.',
+  kpAutoTitle: '🔗 Kaderplaner',
+  kpAutoText: (n, offen) => n + (n === 1 ? ' Spiel passt' : ' Spiele passen') + ' zu einem Spieltag im Kaderplaner' + (offen > n ? ' (weitere ' + (offen - n) + ' im Spielbericht einzeln verknüpfen)' : '') + '.',
+  kpOpenHint: n => n + (n === 1 ? ' Spiel ist' : ' Spiele sind') + ' noch keinem Spieltag zugeordnet – im Spielbericht einzeln verknüpfen.',
+  kpAutoBtn: '🔗 Alle verknüpfen', kpAutoSub: 'Gleiches Datum, bei mehreren Spielen am Tag passender Gegner:',
+  kpAutoDo: n => n + (n === 1 ? ' Spiel verknüpfen' : ' Spiele verknüpfen'),
+  kpAutoDone: n => n + (n === 1 ? ' Spiel' : ' Spiele') + ' verknüpft.',
+  kpHasResult: 'Ergebnis vorhanden',
+  kpDay: d => d === 0 ? 'gleicher Tag' : d + (d === 1 ? ' Tag' : ' Tage') + ' daneben',
+  xSendTitle: 'An PitchPro senden', xSendPkgTitle: 'Spieltag an Helfer senden',
+  xSendBtn: '📲 An PitchPro senden', xSendPkgBtn: '📲 Spieltag an Helfer senden',
+  xSendPkgHint: 'Ein Elternteil protokolliert mit seinem PitchPro und schickt dir danach den Bericht zurück.',
+  xWhat: 'Was soll mit?', xGoals: 'Tore', xAlways: 'immer', xCards: 'Karten',
+  xSubs: 'Wechsel und Spielzeiten', xSubsHint: 'Ohne Wechsel zeigt der Bericht keine Spielzeiten.',
+  xNotes: 'Notizen', xOpp: 'Spielernamen des Gegners',
+  xLineup: 'Aufstellung und Torwart', xLineupHint: 'Ohne: der Helfer legt die Startelf selbst fest.',
+  xReminders: 'Wechselerinnerung und faire Spielzeit', xPlan: 'Wechselplan', xAssists: 'Vorlagen abfragen', xOppSquad: 'Kader des Gegners',
+  xNamesTitle: 'Namen', xNamesFirst: 'Vornamen', xNamesNumber: 'Nur Rückennummern', xNamesFull: 'Voller Name',
+  xNamesHint: 'Beim Zusammenführen bleiben deine eigenen Namen erhalten.',
+  xQrBtn: '🔳 QR-Code zeigen', xMsgBtn: '💬 Als Nachricht teilen', xFileBtn: '📄 Als Datei teilen',
+  xNeedsApp: 'Der Empfänger braucht PitchPro. Es geht nichts über einen Server – der Bericht steckt im Code.',
+  xPkgHint: 'Nach dem Abpfiff schickt der Helfer den Bericht genauso zurück. Du kannst ihn dann mit deinem Spiel zusammenführen.',
+  xQrTitle: 'QR-Code', xQrHow: 'Auf dem anderen Gerät: PitchPro → 📥 Empfangen → QR-Code scannen. Tipp: Bildschirm hell stellen.',
+  xBackToOptions: '‹ Auswahl ändern',
+  xTooBig: 'Zu viel für einen QR-Code – bitte als Nachricht oder Datei teilen, oder weniger auswählen.',
+  xMsgHead: '⚽ PitchPro-Spielbericht', xMsgHeadPkg: '📋 PitchPro-Spieltag',
+  xMsgHow: 'In PitchPro öffnen: 📥 Empfangen → Code einfügen (die ganze Nachricht kopieren).',
+  xFileRep: 'PitchPro_Bericht', xFilePkg: 'PitchPro_Spieltag',
+  xRecvBtn: '📥 Bericht oder Spieltag empfangen', xRecvTitle: 'Empfangen', xRecvSub: 'Spielbericht oder Spieltag aus einem anderen PitchPro',
+  xScanBtn: '📷 QR-Code scannen', xScanHint: 'Den Code auf dem anderen Handy mit der Kamera erfassen',
+  xPasteBtn: '💬 Code aus Nachricht einfügen', xPasteHint: 'Die ganze Nachricht kopieren und hier einfügen',
+  xFileOpenBtn: '📄 Datei öffnen', xFileOpenHint: 'Eine geteilte PitchPro-Datei auswählen',
+  xOpenCode: 'Öffnen', xNoCode: 'Kein PitchPro-Code gefunden.', xBadCode: 'Der Code ist unvollständig oder beschädigt.',
+  xLibMissing: 'Diese Funktion fehlt in dieser Installation (Ordner lib).',
+  xNoCamera: 'Kamera nicht verfügbar – bitte den Code als Nachricht oder Datei schicken lassen.',
+  xCamDenied: 'Kein Zugriff auf die Kamera. In den Einstellungen des Handys für PitchPro erlauben.',
+  xScanTip: 'QR-Code in den Rahmen halten', xScanOther: 'Das ist kein PitchPro-Code.', xScanCancel: 'Abbrechen',
+  xRecvRepTitle: 'Spielbericht empfangen', xRecvPkgTitle: 'Spieltag empfangen',
+  xRepInfo: (g, subs, cards) => 'Enthält Tore' + (cards ? ', Karten' : '') + (subs ? ', Wechsel und Spielzeiten.' : ' – ohne Wechsel und Spielzeiten.'),
+  xPkgInfo: n => n + ' Spieler. Das Spiel wird angelegt; du protokollierst wie gewohnt und schickst den Bericht nach dem Abpfiff über 📲 zurück.',
+  xPkgTake: 'Spiel anlegen', xPkgTaken: 'Spieltag übernommen.', xPkgExists: 'Dieses Spiel ist schon vorhanden.',
+  xOpenMatch: 'Spiel öffnen', xPkgReplace: 'Neu übernehmen', xPkgReplaceHint: 'Ersetzt das noch nicht angepfiffene Spiel',
+  xSameMatch: 'Dieses Spiel hast du schon.',
+  xMergeAdd: 'Zusammenführen', xMergeAddHint: 'Fehlende Ereignisse ergänzen, deine Einträge bleiben',
+  xMergeReplace: 'Ersetzen', xMergeReplaceHint: 'Ereignisse und Spielzeit aus dem empfangenen Bericht übernehmen',
+  xSaveNew: 'Als eigenes Spiel speichern', xOrMerge: 'Oder mit einem deiner Spiele zusammenführen',
+  xSaved: 'Spielbericht gespeichert.', xMerged: 'Zusammengeführt.',
+  xReceivedNote: '📥 Empfangener Bericht', xNoSubsNote: 'ohne Wechsel, daher keine Spielzeiten',
+  xHelperNote: 'Spieltag vom Trainer: nach dem Abpfiff im Bericht über „📲 An PitchPro senden“ zurückschicken.',
+  xPlayerN: n => 'Spieler ' + n,
+  xSquadTitle: n => 'Kader (' + n + ' Spieler)', xSquadNone: 'Ohne Team', xSquadNew: () => '+ Neues Team',
+  xTeamName: 'Name des neuen Teams', assignTeam: 'Team zuordnen', assignCur: n => 'Team: ' + n, assignNone: 'Ohne Team', assignDo: 'Übernehmen', assigned: 'Team zugeordnet.',
+  feedback: '✉︎ Feedback senden', feedbackSubject: 'PitchPro – Feedback',
+  feedbackBody: v => 'Hallo Simon,\n\n\n\n---\nPitchPro ' + v,
+  recommend: '📣 PitchPro weiterempfehlen', rate: '⭐ PitchPro bewerten',
+  recommendText: 'Schau dir PitchPro an – Tore, Karten & Wechsel am Spielfeldrand per Tipp notieren, mit fairer Spielzeit und Spielbericht. Offline, ohne Konto und Werbung.',
+  xSquadNoneHint: 'Das Spiel wird gespeichert, zählt aber in keiner Team-Statistik. Zuordnen geht später im Spielbericht über „Team zuordnen“.',
+  xSquadNewHint: 'Legt die Mannschaft mit diesen Spielern unter Teams & Kader an. Das Spiel zählt in ihrer Statistik.',
+  xSquadAssignHint: 'Spieler werden über Vornamen (bei geteilten Nummern über die Rückennummer) erkannt; neue werden ergänzt. Das Spiel zählt in der Statistik dieses Teams.',
+  xInSquad: 'dabei'
+});
+Object.assign(I18N.en, {
+  kpLinkBtn: '🔗 Link to squad planner matchday', kpLinkTitle: 'Choose squad planner matchday',
+  kpLinkSub: 'Result, scorers and playing time will go to this matchday.',
+  kpNoCand: 'No free matchday in the squad planner – create it there first.',
+  kpLinked: (n, total) => 'Linked – ' + n + ' of ' + total + ' players matched.',
+  kpLinkedTo: s => '🔗 In the squad planner: ' + s, kpLinkedUnknown: 'matchday no longer exists',
+  kpUnmapped: s => 'Not matched (missing in the squad planner): ' + s,
+  kpChange: 'Change link', kpUnlink: 'Remove link',
+  kpUnlinked: 'Link removed. The result in the squad planner stays.',
+  kpAutoTitle: '🔗 Squad planner',
+  kpAutoText: (n, offen) => n + (n === 1 ? ' match fits' : ' matches fit') + ' a matchday in the squad planner' + (offen > n ? ' (link the other ' + (offen - n) + ' one by one in the report)' : '') + '.',
+  kpOpenHint: n => n + (n === 1 ? ' match is' : ' matches are') + ' not linked to a matchday yet – link them one by one in the report.',
+  kpAutoBtn: '🔗 Link all', kpAutoSub: 'Same date; with several matches that day, matching opponent:',
+  kpAutoDo: n => 'Link ' + n + (n === 1 ? ' match' : ' matches'),
+  kpAutoDone: n => n + (n === 1 ? ' match' : ' matches') + ' linked.',
+  kpHasResult: 'result entered',
+  kpDay: d => d === 0 ? 'same day' : d + (d === 1 ? ' day' : ' days') + ' apart',
+  xSendTitle: 'Send to PitchPro', xSendPkgTitle: 'Send matchday to a helper',
+  xSendBtn: '📲 Send to PitchPro', xSendPkgBtn: '📲 Send matchday to a helper',
+  xSendPkgHint: 'A parent logs the match in their PitchPro and sends the report back to you afterwards.',
+  xWhat: 'What to include', xGoals: 'Goals', xAlways: 'always', xCards: 'Cards',
+  xSubs: 'Substitutions and playing time', xSubsHint: 'Without substitutions the report shows no playing time.',
+  xNotes: 'Notes', xOpp: "Opponent's player names",
+  xLineup: 'Lineup and goalkeeper', xLineupHint: 'Without: the helper picks the starting lineup.',
+  xReminders: 'Substitution reminder and fair playing time', xPlan: 'Substitution plan', xAssists: 'Ask for assists', xOppSquad: "Opponent's squad",
+  xNamesTitle: 'Names', xNamesFirst: 'First names', xNamesNumber: 'Shirt numbers only', xNamesFull: 'Full name',
+  xNamesHint: 'When merging, your own names are kept.',
+  xQrBtn: '🔳 Show QR code', xMsgBtn: '💬 Share as message', xFileBtn: '📄 Share as file',
+  xNeedsApp: 'The recipient needs PitchPro. No server involved – the report is inside the code.',
+  xPkgHint: 'After the final whistle the helper sends the report back the same way. You can then merge it with your match.',
+  xQrTitle: 'QR code', xQrHow: 'On the other device: PitchPro → 📥 Receive → Scan QR code. Tip: turn your screen brightness up.',
+  xBackToOptions: '‹ Change selection',
+  xTooBig: 'Too much for a QR code – please share as message or file, or select less.',
+  xMsgHead: '⚽ PitchPro match report', xMsgHeadPkg: '📋 PitchPro matchday',
+  xMsgHow: 'Open in PitchPro: 📥 Receive → Paste code (copy the whole message).',
+  xFileRep: 'PitchPro_Report', xFilePkg: 'PitchPro_Matchday',
+  xRecvBtn: '📥 Receive report or matchday', xRecvTitle: 'Receive', xRecvSub: 'Match report or matchday from another PitchPro',
+  xScanBtn: '📷 Scan QR code', xScanHint: 'Point the camera at the code on the other phone',
+  xPasteBtn: '💬 Paste code from message', xPasteHint: 'Copy the whole message and paste it here',
+  xFileOpenBtn: '📄 Open file', xFileOpenHint: 'Choose a shared PitchPro file',
+  xOpenCode: 'Open', xNoCode: 'No PitchPro code found.', xBadCode: 'The code is incomplete or damaged.',
+  xLibMissing: 'This feature is missing in this installation (lib folder).',
+  xNoCamera: 'Camera not available – please have the code sent as a message or file.',
+  xCamDenied: "No camera access. Allow it for PitchPro in the phone's settings.",
+  xScanTip: 'Hold the QR code inside the frame', xScanOther: 'This is not a PitchPro code.', xScanCancel: 'Cancel',
+  xRecvRepTitle: 'Match report received', xRecvPkgTitle: 'Matchday received',
+  xRepInfo: (g, subs, cards) => 'Contains goals' + (cards ? ', cards' : '') + (subs ? ', substitutions and playing time.' : ' – without substitutions and playing time.'),
+  xPkgInfo: n => n + ' players. The match will be created; log it as usual and send the report back via 📲 after the final whistle.',
+  xPkgTake: 'Create match', xPkgTaken: 'Matchday added.', xPkgExists: 'This match already exists.',
+  xOpenMatch: 'Open match', xPkgReplace: 'Take over again', xPkgReplaceHint: 'Replaces the match that has not kicked off yet',
+  xSameMatch: 'You already have this match.',
+  xMergeAdd: 'Merge', xMergeAddHint: 'Add missing events, your entries stay',
+  xMergeReplace: 'Replace', xMergeReplaceHint: 'Use events and playing time from the received report',
+  xSaveNew: 'Save as separate match', xOrMerge: 'Or merge with one of your matches',
+  xSaved: 'Match report saved.', xMerged: 'Merged.',
+  xReceivedNote: '📥 Received report', xNoSubsNote: 'without substitutions, so no playing time',
+  xHelperNote: "Matchday from the coach: after the final whistle, send it back via '📲 Send to PitchPro' in the report.",
+  xPlayerN: n => 'Player ' + n,
+  xSquadTitle: n => 'Squad (' + n + ' players)', xSquadNone: 'No team', xSquadNew: () => '+ New team',
+  xTeamName: 'Name of the new team', assignTeam: 'Assign team', assignCur: n => 'Team: ' + n, assignNone: 'No team', assignDo: 'Apply', assigned: 'Team assigned.',
+  feedback: '✉︎ Send feedback', feedbackSubject: 'PitchPro – Feedback',
+  feedbackBody: v => 'Hi Simon,\n\n\n\n---\nPitchPro ' + v,
+  recommend: '📣 Recommend PitchPro', rate: '⭐ Rate PitchPro',
+  recommendText: 'Check out PitchPro – log goals, cards & subs on the sideline with one tap, with fair playing time and match reports. Offline, no account, no ads.',
+  xSquadNoneHint: 'The match is saved but does not count in any team statistics. You can assign it later in the match report via "Assign team".',
+  xSquadNewHint: 'Creates the team with these players under Teams & squads. The match counts in its statistics.',
+  xSquadAssignHint: 'Players are matched by first name (by shirt number if only numbers were shared); new ones are added. The match counts in this team’s statistics.',
+  xInSquad: 'in squad'
+});
+
 
 /* Tippen und langes Druecken */
 let pressTimer = null, longFired = false;
@@ -3339,7 +4370,25 @@ document.addEventListener('input', e => {
     if(tm && v){ tm.name = v.slice(0, 50); save(); $('title').textContent = tm.name; }
   }
 });
-document.addEventListener('change', e => { if(e.target.id === 'opp-name') render(false); });
+document.addEventListener('change', e => {
+  if(e.target.id === 'opp-name') render(false);
+  if((e.target.id === 'match-date' || e.target.id === 'match-time') && cur().v === 'live'){
+    // Datum und Uhrzeit gemeinsam lesen; ein leeres Feld laesst den alten Wert stehen
+    const dv = /^(\d{4})-(\d{2})-(\d{2})$/.exec(($('match-date') || {}).value || '');
+    const tv = /^(\d{1,2}):(\d{2})/.exec(($('match-time') || {}).value || '');
+    patchMatch(cur().id, m => {
+      const old = new Date(matchDate(m));
+      const d = new Date(dv ? +dv[1] : old.getFullYear(), dv ? +dv[2] - 1 : old.getMonth(), dv ? +dv[3] : old.getDate(),
+        tv ? +tv[1] : old.getHours(), tv ? +tv[2] : old.getMinutes(), 0);
+      return isFinite(d.getTime()) ? Object.assign({}, m, { kickoffAt: d.getTime() }) : m;
+    });
+  }
+  if(e.target.id === 'match-opp' && cur().v === 'live'){
+    const v = e.target.value.trim().slice(0, 50);
+    if(v) patchMatch(cur().id, m => Object.assign({}, m, { oppName: v }));
+    render(false);
+  }
+});
 document.addEventListener('keydown', e => {
   if(e.key !== 'Enter') return;
   if(e.target.id === 'p-name'){ e.preventDefault(); A.addPlayer(); }
@@ -3455,12 +4504,180 @@ function startFromKaderplaner(d){
   STACK = [{ v: 'home' }];
   prepareFromMatchday(md, { matchId: d.matchId, names });
 }
+/* ---------------------------------------------------------------------
+   VERKNUEPFEN MIT KADERPLANER-SPIELTAGEN (nur eingebettet)
+   Spiele, die nicht im Kaderplaner gestartet wurden - im eigenen PitchPro
+   eines Helfers protokolliert, als Bericht empfangen oder per Sicherung
+   uebernommen -, kennen ihren Spieltag nicht. Der Kaderplaner schickt
+   seine Spieltage (kp:matchdays); hier wird ein Spiel einem Spieltag
+   zugeordnet und die Spieler ueber Name, Vorname bzw. Rueckennummer.
+   Danach meldet bridgeAfterSave das Ergebnis wie bei jedem verknuepften
+   Spiel. kp:receive { matchId } oeffnet "Empfangen" und verknuepft den
+   naechsten empfangenen Bericht direkt mit diesem Spieltag.
+   Eigenstaendig (Web, Stores) ist der ganze Block ohne Wirkung.
+--------------------------------------------------------------------- */
+let KP_MD = [];
+let KP_RECV = null;   // { matchId, until } - Spieltag fuer den naechsten empfangenen Bericht
+function kpTakeMatchdays(list){
+  if(!Array.isArray(list)) return;
+  KP_MD = list.slice(0, 400).map(x => {
+    if(!x || typeof x !== 'object' || typeof x.matchId !== 'string' || !KP_ID.test(x.matchId)) return null;
+    const date = typeof x.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x.date) ? x.date : '';
+    if(!date) return null;
+    const players = (Array.isArray(x.players) ? x.players : []).slice(0, 80).map(p => {
+      if(!p || typeof p !== 'object' || typeof p.id !== 'string' || !KP_ID.test(p.id)) return null;
+      const name = kpStr(p.name, 60); if(!name) return null;
+      const n = Number(p.number);
+      return { id: p.id, name, number: p.number !== '' && p.number != null && isFinite(n) ? n : null };
+    }).filter(Boolean);
+    return { matchId: x.matchId, date, team: kpStr(x.team, 50), opponent: kpStr(x.opponent, 50),
+             home: x.home !== false, result: x.result === true, players };
+  }).filter(Boolean);
+  const r = cur();
+  if(!sheetOpen() && r && (r.v === 'home' || r.v === 'report')) render(false);
+}
+const kpIso = ts => { const d = new Date(ts); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+const kpDayMs = iso => Date.parse(iso + 'T12:00:00');
+const kpFirst = s => String(s || '').trim().split(/\s+/)[0].toLowerCase();
+const kpNorm = s => String(s || '').toLowerCase().replace(/[^a-z0-9äöüß]/g, '');
+const kpLinkedIds = except => new Set(DB.matches.filter(m => m.kp && m.id !== except).map(m => m.kp.matchId));
+const kpMdById = id => KP_MD.find(x => x.matchId === id) || null;
+/* Gegnername aehnlich? ("TSV Hagen E1" ~ "Hagen") */
+function kpSameOpp(a, b){
+  const x = kpNorm(a), y = kpNorm(b);
+  return !!x && !!y && (x.indexOf(y) !== -1 || y.indexOf(x) !== -1);
+}
+/* PitchPro-Spieler -> Kaderplaner-ID. Nur eindeutige Treffer, in beide
+   Richtungen: erst voller Name, dann Vorname, zuletzt Rueckennummer. */
+function kpMapPlayers(m, md){
+  const ids = {}, used = new Set();
+  const step = test => m.ownPlayers.forEach(p => {
+    if(ids[p.id]) return;
+    const hits = md.players.filter(k => !used.has(k.id) && test(p, k));
+    if(hits.length !== 1) return;
+    if(m.ownPlayers.filter(q => !ids[q.id] && test(q, hits[0])).length !== 1) return;
+    ids[p.id] = hits[0].id; used.add(hits[0].id);
+  });
+  step((p, k) => p.name.trim().toLowerCase() === k.name.toLowerCase());
+  step((p, k) => p.name.charAt(0) !== '#' && kpFirst(p.name) === kpFirst(k.name));
+  step((p, k) => p.number != null && k.number != null && p.number === k.number);
+  return ids;
+}
+/* Freie Spieltage, naechstes Datum zuerst */
+function kpCandidates(m){
+  const day = kpDayMs(kpIso(matchDate(m))), linked = kpLinkedIds(m.id);
+  return KP_MD.filter(x => !linked.has(x.matchId))
+    .map(x => ({ x, d: Math.round(Math.abs(kpDayMs(x.date) - day) / 864e5) }))
+    .sort((a, b) => a.d - b.d || (kpSameOpp(b.x.opponent, m.oppName) ? 1 : 0) - (kpSameOpp(a.x.opponent, m.oppName) ? 1 : 0))
+    .slice(0, 8);
+}
+/* Eindeutige Paare fuer "Alle verknuepfen": gleicher Tag, bei mehreren
+   Spieltagen an diesem Tag zusaetzlich passender Gegner. */
+function kpAutoPairs(){
+  if(!EMBEDDED || !KP_MD.length) return [];
+  const linked = kpLinkedIds(null);
+  const pairs = [];
+  DB.matches.filter(m => !m.kp && m.clock.status === 'finished').forEach(m => {
+    const iso = kpIso(matchDate(m));
+    let c = KP_MD.filter(x => x.date === iso && !linked.has(x.matchId));
+    if(c.length > 1) c = c.filter(x => kpSameOpp(x.opponent, m.oppName));
+    if(c.length === 1) pairs.push({ m, x: c[0] });
+  });
+  // Ein Spieltag darf nur einmal vorkommen
+  const n = {}; pairs.forEach(p => { n[p.x.matchId] = (n[p.x.matchId] || 0) + 1; });
+  return pairs.filter(p => n[p.x.matchId] === 1);
+}
+function kpLinkMatch(m, x){
+  const ids = kpMapPlayers(m, x);
+  const i = DB.matches.findIndex(y => y.id === m.id);
+  if(i === -1) return null;
+  DB.matches[i] = Object.assign({}, m, { kp: { matchId: x.matchId, ids } });
+  return { mapped: Object.keys(ids).length, total: m.ownPlayers.length };
+}
+const kpMdLabel = x => (x.opponent ? (x.home ? '' : '@ ') + x.opponent : '–');
+const kpMdSub = (x, d) => { const t = T(); return [x.team, fmtDate(kpDayMs(x.date)), d == null ? '' : t.kpDay(d), x.result ? t.kpHasResult : ''].filter(Boolean).join(' · '); };
+function kpOpenLink(m){
+  const t = T(), c = kpCandidates(m);
+  openSheet(t.kpLinkTitle, t.kpLinkSub,
+    (c.length ? c.map(({ x, d }) => act('kpLinkDo', kpMdLabel(x), kpMdSub(x, d), null, ' data-id="' + m.id + '" data-md="' + x.matchId + '"')).join('')
+              : '<div class="empty">' + esc(t.kpNoCand) + '</div>') +
+    (m.kp ? '<button class="btn ghost" data-act="kpUnlink" data-id="' + m.id + '" style="margin-top:8px">' + esc(t.kpUnlink) + '</button>' : ''));
+}
+/* Hinweis- und Knopfzeilen im Spielbericht */
+function kpReportHtml(m){
+  if(!EMBEDDED || m.clock.status !== 'finished') return '';
+  const t = T();
+  if(!m.kp) return KP_MD.length ? '<button class="btn soft" data-act="kpLink" data-id="' + m.id + '" style="margin-top:8px">' + esc(t.kpLinkBtn) + '</button>' : '';
+  const x = kpMdById(m.kp.matchId);
+  const ohne = m.ownPlayers.filter(p => !m.kp.ids[p.id]).map(p => p.name);
+  return '<div class="hint" style="text-align:center">' + esc(t.kpLinkedTo(x ? kpMdLabel(x) + ' · ' + fmtDate(kpDayMs(x.date)) : t.kpLinkedUnknown)) + '</div>' +
+    (ohne.length ? '<div class="hint" style="text-align:center">' + esc(t.kpUnmapped(ohne.join(', '))) + '</div>' : '') +
+    (KP_MD.length ? '<button class="btn ghost" data-act="kpLink" data-id="' + m.id + '" style="margin-top:4px">' + esc(t.kpChange) + '</button>' : '');
+}
+/* Karte auf der Startseite */
+function kpHomeHtml(){
+  if(!EMBEDDED || !KP_MD.length) return '';
+  const t = T(), pairs = kpAutoPairs();
+  const offen = DB.matches.filter(m => !m.kp && m.clock.status === 'finished').length;
+  if(!offen) return '';
+  return '<div class="card" style="margin-top:12px"><div style="font-size:17px;font-weight:800">' + esc(t.kpAutoTitle) + '</div>' +
+    '<div class="hint" style="margin:4px 0 10px;font-size:14px">' + esc(pairs.length ? t.kpAutoText(pairs.length, offen) : t.kpOpenHint(offen)) + '</div>' +
+    (pairs.length ? '<button class="btn" data-act="kpLinkAll">' + esc(t.kpAutoBtn) + '</button>' : '') + '</div>';
+}
+Object.assign(A, {
+  kpLink(el){ const m = matchById(el.dataset.id); if(m) kpOpenLink(m); },
+  kpLinkDo(el){
+    const m = matchById(el.dataset.id), x = kpMdById(el.dataset.md);
+    if(!m || !x) return;
+    const r = kpLinkMatch(m, x); if(!r) return;
+    closeSheet(); save(); render(false);
+    toast(T().kpLinked(r.mapped, r.total));
+  },
+  kpUnlink(el){
+    const m = matchById(el.dataset.id); if(!m) return;
+    const i = DB.matches.findIndex(y => y.id === m.id); if(i === -1) return;
+    DB.matches[i] = Object.assign({}, m, { kp: null });
+    delete bridgeSent[m.id];
+    closeSheet(); save(); render(false); toast(T().kpUnlinked);
+  },
+  kpLinkAll(){
+    const t = T(), pairs = kpAutoPairs(); if(!pairs.length) return;
+    openSheet(t.kpAutoTitle, t.kpAutoSub,
+      pairs.map(({ m, x }) => '<div class="ev"><span class="tx"><b>' + esc((m.isHome ? m.ownName + ' – ' + m.oppName : m.oppName + ' – ' + m.ownName)) +
+        '</b><br>' + esc(fmtDate(matchDate(m)) + ' → ' + kpMdLabel(x) + (x.result ? ' (' + t.kpHasResult + ')' : '')) + '</span></div>').join('') +
+      '<button class="btn" data-act="kpLinkAllDo" style="margin-top:12px">' + esc(t.kpAutoDo(pairs.length)) + '</button>');
+  },
+  kpLinkAllDo(){
+    const pairs = kpAutoPairs();
+    pairs.forEach(({ m, x }) => kpLinkMatch(m, x));
+    closeSheet(); save(); render(false);
+    toast(T().kpAutoDone(pairs.length));
+  }
+});
+/* Empfangener Bericht -> direkt mit dem angefragten Spieltag verknuepfen */
+function kpAfterReceive(m){
+  if(!EMBEDDED || !KP_RECV || Date.now() > KP_RECV.until) return m;
+  if(m.kp || m.clock.status !== 'finished') return m;
+  const x = kpMdById(KP_RECV.matchId);
+  if(!x || kpLinkedIds(m.id).has(x.matchId)) return m;
+  KP_RECV = null;
+  const ids = kpMapPlayers(m, x);
+  setTimeout(() => toast(T().kpLinked(Object.keys(ids).length, m.ownPlayers.length)), 400);
+  return Object.assign({}, m, { kp: { matchId: x.matchId, ids } });
+}
 if(EMBEDDED && BRIDGE_ORIGIN){
   window.addEventListener('message', e => {
     if(e.source !== window.parent || e.origin !== BRIDGE_ORIGIN) return;
     const d = e.data;
     if(!d || typeof d !== 'object' || d.src !== 'kaderplaner' || d.v !== 1) return;
     if(d.type === 'kp:start-match') startFromKaderplaner(d);
+    else if(d.type === 'kp:matchdays') kpTakeMatchdays(d.list);
+    else if(d.type === 'kp:receive'){
+      if(typeof d.matchId === 'string' && KP_ID.test(d.matchId)){
+        KP_RECV = { matchId: d.matchId, until: Date.now() + 15 * 60000 };
+        STACK = [{ v: 'home' }]; render(true); A.xReceive();
+      }
+    }
     else if(d.type === 'kp:back') bridgeSend('pp:back', { handled: back() });
     else if(d.type === 'kp:caps') bridgeCaps.share = d.share === true;
     else if(d.type === 'kp:resync'){ bridgeLastClock = null; bridgeLastReminder = '-'; bridgeAfterSave(true); tick(false); syncNotification(Date.now()); }
@@ -3469,6 +4686,8 @@ if(EMBEDDED && BRIDGE_ORIGIN){
 
 /* Cordova: Android-Zuruecktaste */
 document.addEventListener('deviceready', () => {
+  proCheck();
+  document.addEventListener('resume', proCheck, false);
   document.addEventListener('backbutton', e => {
     e.preventDefault();
     // Auf der Startseite passiert nichts - die App soll am Spielfeldrand
