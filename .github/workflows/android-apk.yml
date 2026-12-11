@@ -127,6 +127,17 @@ jobs:
       - name: Android-Projekt anlegen
         run: npx cap add android
 
+      - name: Kamera erlauben (QR-Codes im Spielprotokoll)
+        # PitchPro im Reiter Live scannt Spielberichte per QR-Code. Ohne diese
+        # Zeile fragt Android gar nicht erst nach der Kamera. Nicht Pflicht:
+        # Geraete ohne Kamera koennen die App weiter installieren.
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          if ! grep -q 'android.permission.CAMERA' "$M"; then
+            sed -i 's#</manifest>#    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n</manifest>#' "$M"
+          fi
+          grep -n 'camera\|CAMERA' "$M"
+
       - name: App-Symbole erzeugen
         run: npx @capacitor/assets generate --android --iconBackgroundColor '#ffffff' --iconBackgroundColorDark '#ffffff'
         continue-on-error: true
